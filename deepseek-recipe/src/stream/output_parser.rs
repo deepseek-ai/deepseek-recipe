@@ -171,6 +171,10 @@ pub(super) enum ArgumentsLabel {
     StringOpen,
     /// `"` after a string value.
     StringClose,
+    /// `""` for a self-closing parameter with a string value.
+    EmptyString,
+    /// `null` for a self-closing parameter without a string value.
+    NullValue,
 }
 
 impl ArgumentsLabel {
@@ -180,6 +184,8 @@ impl ArgumentsLabel {
             Self::ArgumentSeparator => ", ",
             Self::KeyValueSeparator => ": ",
             Self::StringOpen | Self::StringClose => "\"",
+            Self::EmptyString => "\"\"",
+            Self::NullValue => "null",
         }
     }
 }
@@ -547,6 +553,24 @@ impl State {
                         is_string_value: false,
                     },
                     ActionOnMatched::Skip,
+                );
+                // A self-closing parameter carries no content. Without these
+                // branches its value is dropped while the arguments keep the
+                // `name": ` prefix, so the tool call ends as `tool_calls` with
+                // arguments that are not JSON.
+                match_branches.add_literal_branch(
+                    "true\"/>",
+                    Stage::ToolCallArguments {
+                        is_first_argument: false,
+                    },
+                    ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::EmptyString),
+                );
+                match_branches.add_literal_branch(
+                    "false\"/>",
+                    Stage::ToolCallArguments {
+                        is_first_argument: false,
+                    },
+                    ActionOnMatched::LabelToolCallArguments(ArgumentsLabel::NullValue),
                 );
                 ActionOnUnmatched::Skip
             }

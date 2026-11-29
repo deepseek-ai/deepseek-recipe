@@ -8,6 +8,14 @@ minor version can contain incompatible changes.
 
 ## Unreleased
 
+### Fixed
+
+- **Self-closing DSML parameters.** A parameter tag that closes itself, such as
+  `<｜DSML｜parameter name="location" string="true"/>`, now contributes the empty
+  string (`null` for `string="false"`) instead of being dropped: the tool call
+  keeps the `"location": ` prefix of the dropped value, and the stream ended as
+  `tool_calls` with arguments that are not JSON.
+
 ## 0.2.0 - 2026-10-20
 
 This release changes the public API of every crate and of the Python package.
