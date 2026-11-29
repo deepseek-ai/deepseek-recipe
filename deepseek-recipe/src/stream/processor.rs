@@ -749,6 +749,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn self_closing_parameters_carry_an_empty_value() {
+        let block = r#"<｜DSML｜tool_calls>
+<｜DSML｜invoke name="get_current_weather">
+<｜DSML｜parameter name="location" string="true"/>
+<｜DSML｜parameter name="unit" string="false"/>
+</｜DSML｜invoke>
+</｜DSML｜tool_calls>"#;
+        let output = format!("{PREAMBLE}\n\n{block}");
+        let chunks = parse_characters(&output, ParsingOptions::default()).await;
+        assert_eq!(content(&chunks), PREAMBLE);
+        assert_tool_calls(
+            &chunks,
+            &[("get_current_weather", r#"{"location": "", "unit": null}"#)],
+        );
+        assert_eq!(finish_chunk(&chunks).0, FinishReason::ToolCalls);
+    }
+
+    #[tokio::test]
     async fn json_text_in_a_string_value_is_escaped() {
         let output = format!("{PREAMBLE}\n\n{TOOL_CALLS}");
         let chunks = parse_characters(&output, ParsingOptions::default()).await;
