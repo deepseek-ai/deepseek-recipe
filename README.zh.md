@@ -26,6 +26,11 @@ deepseek-recipe 包含一套 Rust 库以及对应的 Python bindings：支持将
 
 以下示例将 Chat Completions 请求转换为 DeepSeek V4.1 prompt。本库根据请求的 `model` 名解析模型版本，默认接受 `DeepSeek-V4-Pro` 与 `DeepSeek-V4.1-Flash`；其他名称（例如 `deepseek-flash`）用 `ConversionOptions::with_model_alias` 注册。
 
+
+如果服务使用检查点 ID [`deepseek-ai/DeepSeek-V4.1-Flash-1017`][v41-checkpoint] 作为请求的 `model` 名，请将这个完整名称注册为 `ModelVersion::DeepseekV41Flash`（Python 中为 `ModelVersion.DeepseekV41Flash`）的别名。
+
+[v41-checkpoint]: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
+
 ### Python
 
 #### 安装

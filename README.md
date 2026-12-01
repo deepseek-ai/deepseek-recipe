@@ -67,6 +67,14 @@ and accepts `DeepSeek-V4-Pro` and `DeepSeek-V4.1-Flash` by default; register
 other names, such as `deepseek-flash`, with
 `ConversionOptions::with_model_alias`.
 
+
+If your service exposes the checkpoint ID
+[`deepseek-ai/DeepSeek-V4.1-Flash-1017`][v41-checkpoint] as the request's model
+name, register that exact string as an alias for `ModelVersion::DeepseekV41Flash`
+(`ModelVersion.DeepseekV41Flash` in Python).
+
+[v41-checkpoint]: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017
+
 ### Python
 
 #### Installation
