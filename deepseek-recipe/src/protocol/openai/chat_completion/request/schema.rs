@@ -36,6 +36,8 @@ pub struct ChatCompletionRequest {
     pub presence_penalty: Option<f32>,
     /// Sampling seed in [0, 2^63), passed through to the caller.
     pub seed: Option<u64>,
+    /// One stop sequence or up to 16 sequences, each nonempty and at most
+    /// 512 UTF-8 bytes.
     pub stop: Option<ChatCompletionStopSequences>,
     pub stream: Option<bool>,
     pub stream_options: Option<ChatCompletionStreamOptions>,

@@ -154,32 +154,39 @@ pub(super) fn validate_tool_name(name: &str, path: &str) -> Result<(), Conversio
 
 /// Maximum number of stop sequences.
 const MAX_STOP_SEQUENCES: usize = 16;
+/// Maximum UTF-8 byte length of one stop sequence.
+const MAX_STOP_SEQUENCE_BYTES: usize = 512;
 
-/// Validate a list of stop sequences: at most [`MAX_STOP_SEQUENCES`] entries,
-/// none empty.
-pub(super) fn validate_stop_sequences(stop_sequences: &[String]) -> Result<(), ConversionError> {
+/// Validate the number and byte length of the stop sequences in `field`.
+pub(super) fn validate_stop_sequences(
+    stop_sequences: &[String],
+    field: &str,
+) -> Result<(), ConversionError> {
     if stop_sequences.len() > MAX_STOP_SEQUENCES {
         return Err(ConversionError::bad_request(format!(
             "Stop string array too long: {}",
             stop_sequences.len()
         )));
     }
-    if let Some(index) = stop_sequences.iter().position(String::is_empty) {
-        return Err(ConversionError::bad_request(format!(
-            "Invalid 'stop[{index}]': empty string. Expected a string with minimum length 1, but \
-             got an empty string instead."
-        )));
+    for (index, stop) in stop_sequences.iter().enumerate() {
+        validate_stop_sequence(stop, &format!("{field}[{index}]"))?;
     }
     Ok(())
 }
 
-/// Validate one stop sequence, which must not be empty.
-pub(super) fn validate_stop_sequence(stop: &str) -> Result<(), ConversionError> {
+/// Validate one stop sequence at `path`, which cannot be empty or exceed the
+/// UTF-8 byte limit.
+pub(super) fn validate_stop_sequence(stop: &str, path: &str) -> Result<(), ConversionError> {
     if stop.is_empty() {
-        return Err(ConversionError::bad_request(
-            "Invalid 'stop': empty string. Expected a string with minimum length 1, but got an \
-             empty string instead.",
-        ));
+        return Err(ConversionError::bad_request(format!(
+            "Invalid '{path}': empty string. Expected a string with minimum length 1, but got an empty string instead."
+        )));
+    }
+    if stop.len() > MAX_STOP_SEQUENCE_BYTES {
+        return Err(ConversionError::bad_request(format!(
+            "Invalid '{path}': expected at most {MAX_STOP_SEQUENCE_BYTES} bytes (UTF-8), but got {} bytes.",
+            stop.len()
+        )));
     }
     Ok(())
 }
@@ -284,7 +291,55 @@ pub(super) fn contains_json_instruction(messages: &[InputMessage]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::anthropic::MessagesRequest;
+    use crate::openai::ChatCompletionRequest;
+    use crate::request::{ConversionOptions, ProtocolRequest};
+
+    #[test]
+    fn chat_stop_sequences_use_utf8_byte_limits() {
+        let fits = "界".repeat(170) + "ab";
+        let too_long = "界".repeat(171);
+        let convert = |stop| {
+            serde_json::from_value::<ChatCompletionRequest>(json!({
+                "model": "DeepSeek-V4.1-Flash",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stop": stop,
+            }))
+            .unwrap()
+            .convert(ConversionOptions::default())
+        };
+        for (accepted, rejected, field) in [
+            (json!(fits), json!(too_long), "stop"),
+            (json!(["end", fits]), json!(["end", too_long]), "stop[1]"),
+        ] {
+            assert!(convert(accepted).is_ok());
+            let error = convert(rejected).expect_err("513-byte stop sequence is rejected");
+            assert_eq!(error.status_code(), 400);
+            assert!(error.to_string().contains(&format!("'{field}'")));
+            assert!(error.to_string().contains("512 bytes"));
+        }
+    }
+
+    #[test]
+    fn messages_stop_sequences_use_utf8_byte_limits() {
+        let convert = |stop| {
+            serde_json::from_value::<MessagesRequest>(json!({
+                "model": "DeepSeek-V4.1-Flash",
+                "messages": [{"role": "user", "content": "Hello"}],
+                "stop_sequences": ["end", stop],
+            }))
+            .unwrap()
+            .convert(ConversionOptions::default())
+        };
+        assert!(convert("界".repeat(170) + "ab").is_ok());
+        let error = convert("界".repeat(171)).expect_err("513-byte stop sequence is rejected");
+        assert_eq!(error.status_code(), 400);
+        assert!(error.to_string().contains("'stop_sequences[1]'"));
+        assert!(error.to_string().contains("512 bytes"));
+    }
 
     #[test]
     fn non_finite_and_out_of_range_top_p_values_are_rejected() {

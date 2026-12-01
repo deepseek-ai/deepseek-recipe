@@ -573,9 +573,9 @@ fn validate_api_params(
 ) -> Result<(), ConversionError> {
     match stop {
         Some(ChatCompletionStopSequences::Array(stop_sequences)) => {
-            validate_stop_sequences(stop_sequences)?;
+            validate_stop_sequences(stop_sequences, "stop")?;
         }
-        Some(ChatCompletionStopSequences::String(stop)) => validate_stop_sequence(stop)?,
+        Some(ChatCompletionStopSequences::String(stop)) => validate_stop_sequence(stop, "stop")?,
         None => {}
     }
     if stream != Some(true) && stream_options.is_some() {

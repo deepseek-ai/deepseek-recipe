@@ -24,6 +24,7 @@ pub struct MessagesRequest {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
+    /// Up to 16 nonempty stop sequences of at most 512 UTF-8 bytes each.
     pub stop_sequences: Option<Vec<String>>,
     pub stream: Option<bool>,
     pub tools: Option<Vec<MessagesTool>>,
