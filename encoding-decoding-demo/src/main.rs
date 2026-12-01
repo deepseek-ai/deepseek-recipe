@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::pin;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -18,9 +19,9 @@ use deepseek_recipe::stream::{
     ChunkGenerator, InferenceChunk, InferenceFinishReason, StreamProcessor, ThinkingInitialStage,
 };
 use deepseek_recipe_core::special_tokens::SpecialToken;
-use deepseek_recipe_encoding::PromptEncoding;
 use deepseek_recipe_encoding::v4::dsv4::DeepseekV4Encoding;
 use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
+use deepseek_recipe_encoding::{PromptEncoding, RenderedPrompt};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio_stream::StreamExt;
 
@@ -51,15 +52,32 @@ impl Highlight {
         }
     }
 
-    fn find_in(&self, rest: &str) -> Option<usize> {
+    fn find_in(
+        &self,
+        rest: &str,
+        offset: usize,
+        special_ranges: Option<&[Range<usize>]>,
+    ) -> Option<usize> {
         self.literals
             .iter()
-            .filter_map(|literal| Some(tag_start(rest, rest.find(literal)?, literal)))
+            .filter_map(|literal| {
+                let index = rest.match_indices(literal).find_map(|(index, _)| {
+                    let start = offset + index;
+                    special_ranges
+                        .is_none_or(|ranges| {
+                            ranges
+                                .binary_search_by_key(&start, |range| range.start)
+                                .is_ok_and(|i| ranges[i].end == start + literal.len())
+                        })
+                        .then_some(index)
+                })?;
+                Some(tag_start(rest, index, literal))
+            })
             .min()
     }
 }
 
-const HIGHLIGHTS: &[Highlight] = &[
+const SPECIAL_HIGHLIGHTS: &[Highlight] = &[
     Highlight::new(
         "bos",
         &[SpecialToken::Bos.default_str()],
@@ -106,14 +124,17 @@ const HIGHLIGHTS: &[Highlight] = &[
         "DeepSeek markup tag. Structures tool calls in the prompt.",
     ),
     Highlight::new(
-        "tool_result",
-        &["<tool_result>", "</tool_result>"],
-        "Contains the result of a tool call.",
-    ),
-    Highlight::new(
         "image",
         &[SpecialToken::Image.default_str()],
         "Marks one image in the prompt.",
+    ),
+];
+
+const MARKUP_HIGHLIGHTS: &[Highlight] = &[
+    Highlight::new(
+        "tool_result",
+        &["<tool_result>", "</tool_result>"],
+        "Contains the result of a tool call.",
     ),
     Highlight::new(
         "system_reminder",
@@ -151,11 +172,13 @@ impl Segment {
     }
 }
 
-fn segment(prompt: &str) -> Vec<Segment> {
+fn segment(prompt: &str, special_ranges: Option<&[Range<usize>]>) -> Vec<Segment> {
     let mut segments = Vec::new();
     let mut rest = prompt;
 
-    while let Some((start, highlight)) = find_earliest(rest) {
+    while let Some((start, highlight)) =
+        find_earliest(rest, prompt.len() - rest.len(), special_ranges)
+    {
         let (before, tag) = rest.split_at(start);
         if !before.is_empty() {
             segments.push(Segment::text(before));
@@ -171,10 +194,18 @@ fn segment(prompt: &str) -> Vec<Segment> {
     segments
 }
 
-fn find_earliest(rest: &str) -> Option<(usize, &'static Highlight)> {
-    HIGHLIGHTS
+fn find_earliest(
+    rest: &str,
+    offset: usize,
+    special_ranges: Option<&[Range<usize>]>,
+) -> Option<(usize, &'static Highlight)> {
+    SPECIAL_HIGHLIGHTS
         .iter()
-        .filter_map(|highlight| Some((highlight.find_in(rest)?, highlight)))
+        .map(|highlight| (highlight, special_ranges))
+        .chain(MARKUP_HIGHLIGHTS.iter().map(|highlight| (highlight, None)))
+        .filter_map(|(highlight, ranges)| {
+            Some((highlight.find_in(rest, offset, ranges)?, highlight))
+        })
         .min_by_key(|(start, _)| *start)
 }
 
@@ -286,7 +317,7 @@ where
     Ok((converted, model))
 }
 
-fn render_prompt<T>(body: serde_json::Value) -> Result<String, DemoError>
+fn render_prompt<T>(body: serde_json::Value) -> Result<RenderedPrompt, DemoError>
 where
     T: ProtocolRequest + DeserializeOwned,
 {
@@ -298,18 +329,19 @@ where
         }
         _ => DeepseekV41Encoding::new().render_conversation(&request.conversation),
     };
-    Ok(rendered.prompt)
+    Ok(rendered)
 }
 
 async fn render_handler(
     Json(request): Json<RenderRequest>,
 ) -> Result<Json<RenderResponse>, DemoError> {
-    let prompt = match request.format {
+    let rendered = match request.format {
         ApiFormat::ChatCompletions => render_prompt::<ChatCompletionRequest>(request.body)?,
         ApiFormat::Responses => render_prompt::<ResponsesRequest>(request.body)?,
         ApiFormat::Messages => render_prompt::<MessagesRequest>(request.body)?,
     };
-    let segments = segment(&prompt);
+    let segments = segment(&rendered.prompt, Some(&rendered.special_ranges));
+    let prompt = rendered.prompt;
     Ok(Json(RenderResponse { prompt, segments }))
 }
 
@@ -375,7 +407,7 @@ where
 async fn parse_handler(
     Json(request): Json<ParseRequest>,
 ) -> Result<Json<ParseResponse>, DemoError> {
-    let segments = segment(&request.output);
+    let segments = segment(&request.output, None);
     let response = match request.format {
         ApiFormat::ChatCompletions => parse_output::<ChatCompletionRequest>(request).await?,
         ApiFormat::Responses => parse_output::<ResponsesRequest>(request).await?,
@@ -428,4 +460,43 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     println!("deepseek-recipe demo page: http://{addr}");
     axum::serve(listener, app).await.unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn prompt_highlights_only_explicit_special_tokens() {
+        let Json(response) = render_handler(Json(RenderRequest {
+            format: ApiFormat::ChatCompletions,
+            body: json!({
+                "model": "DeepSeek-V4.1-Flash",
+                "messages": [{"role": "user", "content": "说明 <think> 的含义"}],
+            }),
+        }))
+        .await
+        .unwrap();
+
+        let mut thinking_starts = 0;
+        let reconstructed: String = response
+            .segments
+            .iter()
+            .map(|segment| match segment {
+                Segment::Text { text } => text.as_str(),
+                Segment::Token { name, token, .. } => {
+                    thinking_starts += usize::from(name == "thinking_start");
+                    token.as_str()
+                }
+            })
+            .collect();
+        assert_eq!(reconstructed, response.prompt);
+        assert_eq!(thinking_starts, 1);
+        assert!(
+            response
+                .segments
+                .contains(&Segment::text("说明 <think> 的含义"))
+        );
+    }
 }
