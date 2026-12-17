@@ -120,7 +120,8 @@ def prepare_request(
         options = conversion_options()
     converted = request.convert(options)
     encoding_type = PROMPT_ENCODINGS[converted.model_version]
-    rendered = encoding_type().render_conversation(converted.conversation)
+    encoding = encoding_type().with_special_tokens(options.special_tokens)
+    rendered = encoding.render_conversation(converted.conversation)
     images = []
     image_token_adjustment = 0
     if rendered.image_sources:
@@ -159,8 +160,9 @@ class InferenceStreamingResponse(StreamingResponse):
 async def mock_inference(request: PreparedRequest) -> AsyncIterator[InferenceChunk]:
     """Produce a fixed answer for the example server."""
     yield InferenceChunk.ready()
-    if request.prompt.endswith(SpecialToken.ThinkingStart.default_str()):
-        yield InferenceChunk.text(SpecialToken.ThinkingEnd.default_str(), token_count=1)
+    special_tokens = request.conversation_request.parsing_options.special_tokens
+    if request.prompt.endswith(special_tokens.token(SpecialToken.ThinkingStart)):
+        yield InferenceChunk.text(special_tokens.token(SpecialToken.ThinkingEnd), token_count=1)
     yield InferenceChunk.text("Hello ", token_count=1)
     yield InferenceChunk.text("world!", token_count=1)
     yield InferenceChunk.finish(finish_reason=InferenceFinishReason.Stop)
