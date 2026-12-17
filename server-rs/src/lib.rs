@@ -32,7 +32,13 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio_stream::{Stream, StreamExt};
 
 const MOCK_ID: &str = "mock-id";
-const MOCK_MODEL: &str = "deepseek-flash";
+
+fn response_model(version: ModelVersion) -> &'static str {
+    match version {
+        ModelVersion::DeepseekV4Pro => "deepseek-v4-pro",
+        _ => "deepseek-flash",
+    }
+}
 
 type PreparedProcessor<R> = (
     String,
@@ -186,12 +192,13 @@ where
     T: ProtocolRequest,
     <<T::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk: Send,
 {
+    let model = response_model(request.model_version);
     let (_, _, processor) = prepare_processor::<T>(request).await?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
-    let mut response = T::Response::new(MOCK_ID.into(), MOCK_MODEL.into(), created, 0, 0);
+    let mut response = T::Response::new(MOCK_ID.into(), model.into(), created, 0, 0);
     let mut chunks = pin!(processor.into_protocol_stream(mock_inference()));
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|error| ConversionError::internal(error.to_string()))?;
@@ -224,7 +231,8 @@ where
         image_count = multi_modal_data.images.len(),
         "rendered prompt"
     );
-    let generator = T::chunk_generator(&request, MOCK_ID.into(), MOCK_MODEL.into());
+    let model = response_model(request.model_version);
+    let generator = T::chunk_generator(&request, MOCK_ID.into(), model.into());
     Ok((
         rendered.prompt,
         multi_modal_data,
