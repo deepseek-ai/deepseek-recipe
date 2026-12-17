@@ -66,3 +66,82 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::to_bytes;
+    use serde_json::{Value, json};
+
+    #[tokio::test]
+    async fn reports_the_resolved_model_in_json_and_sse() {
+        for (model, expected) in [
+            ("DeepSeek-V4-Pro", "deepseek-v4-pro"),
+            ("DeepSeek-V4.1-Flash", "deepseek-flash"),
+        ] {
+            for stream in [false, true] {
+                assert_response_model::<ChatCompletionRequest>(
+                    json!({
+                        "model": model,
+                        "messages": [{"role":"user","content":"Hello"}],
+                        "stream": stream,
+                    }),
+                    expected,
+                )
+                .await;
+                assert_response_model::<ResponsesRequest>(
+                    json!({"model": model, "input": "Hello", "stream": stream}),
+                    expected,
+                )
+                .await;
+                assert_response_model::<MessagesRequest>(
+                    json!({
+                        "model": model,
+                        "messages": [{"role":"user","content":"Hello"}],
+                        "max_tokens": 32,
+                        "stream": stream,
+                    }),
+                    expected,
+                )
+                .await;
+            }
+        }
+    }
+
+    async fn assert_response_model<T>(request: Value, expected: &str)
+    where
+        T: ProtocolRequest + DeserializeOwned,
+        <<T::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk:
+            Serialize + Send,
+    {
+        let stream = request["stream"].as_bool().unwrap();
+        let request = serde_json::from_value::<T>(request).unwrap();
+        let response = api_handler(Json(request)).await.unwrap();
+        let body = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
+
+        if !stream {
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["model"], expected);
+            return;
+        }
+
+        let body = std::str::from_utf8(&body).unwrap();
+        let mut model_fields = 0;
+        for line in body.lines() {
+            let Some(data) = line.strip_prefix("data: ") else {
+                continue;
+            };
+            if data == "[DONE]" {
+                continue;
+            }
+            let event: Value = serde_json::from_str(data).unwrap();
+            for path in ["/model", "/response/model", "/message/model"] {
+                if let Some(model) = event.pointer(path) {
+                    assert_eq!(model, expected);
+                    model_fields += 1;
+                }
+            }
+        }
+        assert!(model_fields > 0, "no model field in {body}");
+    }
+}
