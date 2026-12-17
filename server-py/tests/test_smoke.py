@@ -10,6 +10,7 @@ from deepseek_recipe import (
     InferenceChunk,
     ModelVersion,
     SpecialToken,
+    SpecialTokens,
     WebSearchBehavior,
 )
 from fastapi.testclient import TestClient
@@ -119,6 +120,43 @@ def test_model_version_selects_the_prompt_encoding():
     v4 = SERVER.prepare_request("chat_completions", body("deepseek-v4-pro"))
     assert system_token in v41.prompt
     assert system_token not in v4.prompt
+
+
+def test_prepare_request_uses_configured_system_token():
+    body = json.dumps({
+        "model": "deepseek-flash",
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": "hi"},
+        ],
+    }).encode()
+    default_token = SpecialToken.System.default_str()
+    custom_token = "<custom-system>"
+    options = SERVER.conversion_options().with_special_tokens(SpecialTokens(system=custom_token))
+
+    default = SERVER.prepare_request("chat_completions", body)
+    customized = SERVER.prepare_request("chat_completions", body, options=options)
+
+    assert default.prompt.count(default_token) == 1
+    assert customized.prompt == default.prompt.replace(default_token, custom_token)
+
+
+def test_default_mock_handles_configured_thinking_tokens():
+    options = SERVER.conversion_options().with_special_tokens(
+        SpecialTokens(thinking_start="<custom-think>", thinking_end="</custom-think>")
+    )
+    with TestClient(SERVER.create_app(options=options)) as client:
+        response = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "deepseek-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+                "thinking": {"type": "enabled"},
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert response_text("/v1/chat/completions", response.json()) == "Hello world!"
 
 
 def test_web_search_conversion_options():
