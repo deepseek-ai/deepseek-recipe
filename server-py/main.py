@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from anyio import CancelScope
 from deepseek_recipe import (
+    IMAGE_SPECIAL_TOKEN_ID,
     CalcResizeError,
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -66,7 +67,13 @@ PROMPT_ENCODINGS = {
 
 @dataclass(frozen=True)
 class PreparedRequest:
-    """The example server's rendered input and protocol response settings."""
+    """The example server's rendered input and protocol response settings.
+
+    ``image_placeholder`` is the spelling used for each image placeholder in
+    ``prompt``. A backend that tokenizes ``prompt`` itself must map this
+    spelling to the model tokenizer's image token. ``image_token_id`` is the
+    V4.1 image token ID when the request contains images.
+    """
 
     protocol: str
     conversation_request: ConversationRequest
@@ -74,6 +81,8 @@ class PreparedRequest:
     images: list[ImageInfo]
     image_token_adjustment: int
     model: str
+    image_placeholder: str
+    image_token_id: int | None
 
     @property
     def stream(self) -> bool:
@@ -120,7 +129,8 @@ def prepare_request(
         options = conversion_options()
     converted = request.convert(options)
     encoding_type = PROMPT_ENCODINGS[converted.model_version]
-    rendered = encoding_type().render_conversation(converted.conversation)
+    encoding = encoding_type().with_special_tokens(options.special_tokens)
+    rendered = encoding.render_conversation(converted.conversation)
     images = []
     image_token_adjustment = 0
     if rendered.image_sources:
@@ -142,6 +152,8 @@ def prepare_request(
         images,
         image_token_adjustment,
         model,
+        options.special_tokens.token(SpecialToken.Image),
+        IMAGE_SPECIAL_TOKEN_ID if rendered.image_sources else None,
     )
 
 
