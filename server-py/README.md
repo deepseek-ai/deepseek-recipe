@@ -54,6 +54,15 @@ that encodes the prompt resolves the value to send with
 `conversation_request.resolve_max_tokens(prompt_tokens, context_limit)`, where
 `prompt_tokens` adds `image_token_adjustment` to the encoded token count.
 
+When a request contains images, `PreparedRequest.image_placeholder` gives the
+placeholder spelling present in `prompt`, and `PreparedRequest.image_token_id`
+gives the V4.1 image token ID (`129264`). A backend that tokenizes `prompt`
+with the checkpoint's tokenizer must map the placeholder spelling to that
+token. The bundled tokenizer uses `<｜image｜>`, while some V4.1 checkpoint
+tokenizers use `<｜deepseek_image｜>`. Configure the spelling used by the
+backend when creating the app, for example
+`conversion_options().with_special_tokens(SpecialTokens(image="<｜deepseek_image｜>"))`.
+
 Use `create_app(options=...)` to change the Rust conversion options, starting
 from `conversion_options()` in [main.py](main.py). `conversion_options()` drops
 Responses `web_search` declarations and rejects Messages `web_search`

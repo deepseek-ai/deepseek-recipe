@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 from deepseek_recipe import (
     ConversionOptions,
+    IMAGE_SPECIAL_TOKEN_ID,
     InferenceChunk,
     ModelVersion,
     SpecialToken,
+    SpecialTokens,
     WebSearchBehavior,
 )
 from fastapi.testclient import TestClient
@@ -119,6 +121,61 @@ def test_model_version_selects_the_prompt_encoding():
     v4 = SERVER.prepare_request("chat_completions", body("deepseek-v4-pro"))
     assert system_token in v41.prompt
     assert system_token not in v4.prompt
+
+
+def test_prepare_request_exposes_image_token_metadata():
+    body = json.dumps({
+        "model": "deepseek-flash",
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {
+                    "url": (
+                        "data:image/png;base64,"
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+                        "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+                    )
+                },
+            }],
+        }],
+    }).encode()
+
+    request = SERVER.prepare_request("chat_completions", body)
+
+    assert request.image_placeholder == SpecialToken.Image.default_str()
+    assert request.image_token_id == IMAGE_SPECIAL_TOKEN_ID
+    assert request.prompt.count(request.image_placeholder) == 1
+    assert len(request.images) == 1
+
+
+def test_prepare_request_uses_custom_image_placeholder():
+    body = json.dumps({
+        "model": "deepseek-flash",
+        "messages": [{
+            "role": "user",
+            "content": [{
+                "type": "image_url",
+                "image_url": {
+                    "url": (
+                        "data:image/png;base64,"
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+                        "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+                    )
+                },
+            }],
+        }],
+    }).encode()
+    image_token = "<｜deepseek_image｜>"
+    options = SERVER.conversion_options().with_special_tokens(
+        SpecialTokens(image=image_token)
+    )
+
+    request = SERVER.prepare_request("chat_completions", body, options=options)
+
+    assert request.image_placeholder == image_token
+    assert request.prompt.count(image_token) == 1
+    assert request.image_token_id == IMAGE_SPECIAL_TOKEN_ID
 
 
 def test_web_search_conversion_options():
