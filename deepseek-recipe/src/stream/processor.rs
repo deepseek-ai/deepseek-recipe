@@ -86,7 +86,7 @@ where
         stream! {
             let mut inference = pin!(inference);
             let mut parser = OutputParser::new(options);
-            let mut pending = PendingOutput::new();
+            let mut pending = PendingOutput::new(thinking_mode && decoder.is_some());
 
             let mut started = false;
             let mut prompt_usage = PromptUsage::default();
@@ -215,11 +215,10 @@ where
                     None => FinishReason::EndOfStream,
                 }
             };
-            if thinking_mode {
-                completion_usage.reasoning_tokens = decoder.as_ref().and_then(|decoder| {
-                    decoder.tokenizer().count_tokens(&pending.reasoning_content)
-                });
-            }
+            completion_usage.reasoning_tokens = decoder
+                .as_ref()
+                .zip(pending.reasoning_content.as_deref())
+                .and_then(|(decoder, content)| decoder.tokenizer().count_tokens(content));
             let finish = OutputChunk::Finish {
                 finish_reason,
                 stop_sequence,
@@ -263,12 +262,12 @@ struct PendingOutput {
     previous_piece_action: OutputAction,
     stop_sequence: Option<String>,
     has_tool_calls: bool,
-    /// The emitted reasoning content.
-    reasoning_content: String,
+    /// The emitted reasoning content when an attached tokenizer can count it.
+    reasoning_content: Option<String>,
 }
 
 impl PendingOutput {
-    fn new() -> Self {
+    fn new(count_reasoning_tokens: bool) -> Self {
         Self {
             chunks: VecDeque::new(),
             pending_segment: None,
@@ -276,7 +275,7 @@ impl PendingOutput {
             previous_piece_action: OutputAction::Skip,
             stop_sequence: None,
             has_tool_calls: false,
-            reasoning_content: String::new(),
+            reasoning_content: count_reasoning_tokens.then(String::new),
         }
     }
 
@@ -313,7 +312,9 @@ impl PendingOutput {
                 logprobs,
             }),
             OutputAction::Reasoning => {
-                self.reasoning_content.push_str(&piece);
+                if let Some(reasoning_content) = &mut self.reasoning_content {
+                    reasoning_content.push_str(&piece);
+                }
                 Some(OutputChunk::Reasoning {
                     content: piece,
                     logprobs,
