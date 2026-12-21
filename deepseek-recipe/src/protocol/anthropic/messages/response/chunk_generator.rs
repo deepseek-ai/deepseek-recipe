@@ -16,7 +16,7 @@ pub struct MessagesChunkGenerator {
     signature: String,
     content_index: usize,
     next_tool_call_index: usize,
-    reasoning_content: String,
+    has_reasoning_content: bool,
     active: Option<MessagesContentBlockKind>,
     prompt_usage: PromptUsage,
     started: bool,
@@ -47,7 +47,7 @@ impl MessagesChunkGenerator {
             thinking_mode,
             content_index: 0,
             next_tool_call_index: 0,
-            reasoning_content: String::new(),
+            has_reasoning_content: false,
             active: None,
             prompt_usage: PromptUsage::default(),
             started: false,
@@ -161,13 +161,13 @@ impl ChunkGenerator for MessagesChunkGenerator {
                         &mut events,
                     );
                 }
-                self.reasoning_content.push_str(&content);
+                self.has_reasoning_content |= !content.is_empty();
                 events.push(
                     self.delta(MessagesContentBlockDelta::ThinkingDelta { thinking: content }),
                 );
             }
             OutputChunk::ToolCallNamed { tool_name } => {
-                let empty_thinking = self.thinking_mode && self.reasoning_content.is_empty();
+                let empty_thinking = self.thinking_mode && !self.has_reasoning_content;
                 let id = new_tool_call_id(self.next_tool_call_index, empty_thinking);
                 self.next_tool_call_index += 1;
                 self.open_block(

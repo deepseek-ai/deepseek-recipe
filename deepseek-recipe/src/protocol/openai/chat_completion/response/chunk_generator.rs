@@ -34,7 +34,7 @@ pub struct ChatCompletionChunkGenerator {
     starts_in_reasoning: bool,
     include_usage: bool,
     next_tool_call_index: u32,
-    reasoning_content: String,
+    has_reasoning_content: bool,
     prompt_usage: PromptUsage,
     system_fingerprint: Option<String>,
 }
@@ -60,7 +60,7 @@ impl ChatCompletionChunkGenerator {
             starts_in_reasoning: thinking_mode,
             include_usage,
             next_tool_call_index: 0,
-            reasoning_content: String::new(),
+            has_reasoning_content: false,
             prompt_usage: PromptUsage::default(),
             system_fingerprint: None,
         }
@@ -145,7 +145,7 @@ impl ChunkGenerator for ChatCompletionChunkGenerator {
                 self.new_chunk(delta, logprobs, None, None)
             }
             OutputChunk::Reasoning { content, logprobs } => {
-                self.reasoning_content.push_str(&content);
+                self.has_reasoning_content |= !content.is_empty();
                 let delta = ChatCompletionMessageDelta {
                     content: Some(None),
                     reasoning_content: Some(Some(content)),
@@ -161,7 +161,7 @@ impl ChunkGenerator for ChatCompletionChunkGenerator {
             OutputChunk::ToolCallNamed { tool_name } => {
                 let index = self.next_tool_call_index;
                 self.next_tool_call_index += 1;
-                let empty_thinking = self.thinking_mode && self.reasoning_content.is_empty();
+                let empty_thinking = self.thinking_mode && !self.has_reasoning_content;
                 let delta = ChatCompletionMessageDelta {
                     tool_calls: Some(vec![ChatCompletionToolCallDelta::Start {
                         index,

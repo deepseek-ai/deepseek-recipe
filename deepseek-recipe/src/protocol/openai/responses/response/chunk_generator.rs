@@ -33,7 +33,7 @@ pub struct ResponsesChunkGenerator {
     sequence_number: usize,
     next_tool_call_index: usize,
     thinking_mode: bool,
-    reasoning_content: String,
+    has_reasoning_content: bool,
     custom_tool_names: HashSet<String>,
     namespace_tool_map: Option<HashMap<String, (String, String)>>,
     client_tool_search: bool,
@@ -72,7 +72,7 @@ impl ResponsesChunkGenerator {
             sequence_number: 0,
             next_tool_call_index: 0,
             thinking_mode,
-            reasoning_content: String::new(),
+            has_reasoning_content: false,
             custom_tool_names: response_options.custom_tool_names,
             namespace_tool_map: response_options.namespace_tool_map,
             client_tool_search: response_options.client_tool_search,
@@ -401,7 +401,7 @@ impl ChunkGenerator for ResponsesChunkGenerator {
                 );
             }
             OutputChunk::Reasoning { content, .. } => {
-                self.reasoning_content.push_str(&content);
+                self.has_reasoning_content |= !content.is_empty();
                 self.append_text(content, None, ResponsesTextKind::Reasoning, &mut events);
             }
             OutputChunk::ToolCallNamed { tool_name } => {
@@ -413,7 +413,7 @@ impl ChunkGenerator for ResponsesChunkGenerator {
                 }
                 self.close_item(ResponsesStatus::Completed, &mut events);
                 let output_index = self.response.output.len();
-                let empty_thinking = self.thinking_mode && self.reasoning_content.is_empty();
+                let empty_thinking = self.thinking_mode && !self.has_reasoning_content;
                 let call_id = new_tool_call_id(self.next_tool_call_index, empty_thinking);
                 let item = if self.custom_tool_names.contains(&tool_name) {
                     self.custom_tool_input = Some(ResponsesCustomToolInputParser::default());
