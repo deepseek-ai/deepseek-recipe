@@ -19,9 +19,11 @@ use deepseek_recipe::request::{
 };
 use deepseek_recipe::response::{Accumulate, ProtocolResponse};
 use deepseek_recipe::stream::{
-    ChunkGenerator, InferenceChunk, InferenceFinishReason, PromptUsage, StreamProcessor,
+    ChunkGenerator, InferenceChunk, InferenceFinishReason, ParsingOptions, PromptUsage,
+    StreamProcessor,
 };
 use deepseek_recipe_core::multimodal::MultiModalData;
+use deepseek_recipe_core::special_tokens::SpecialToken;
 use deepseek_recipe_encoding::PromptEncoding;
 use deepseek_recipe_encoding::v4::dsv4::DeepseekV4Encoding;
 use deepseek_recipe_encoding::v4::dsv41::DeepseekV41Encoding;
@@ -143,9 +145,10 @@ where
     T: ProtocolRequest,
     <<T::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk: Serialize + Send,
 {
+    let mock_inference_chunks = mock_inference(&request.parsing_options);
     let (prompt, multi_modal_data, processor) = prepare_processor::<T>(request).await?;
     let events = processor
-        .into_protocol_stream(mock_inference())
+        .into_protocol_stream(mock_inference_chunks)
         .map(|chunk| {
             let chunk =
                 chunk.map_err(|error| serde_json::Error::io(std::io::Error::other(error)))?;
@@ -186,13 +189,14 @@ where
     T: ProtocolRequest,
     <<T::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk: Send,
 {
+    let inference = mock_inference(&request.parsing_options);
     let (_, _, processor) = prepare_processor::<T>(request).await?;
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs())
         .unwrap_or(0);
     let mut response = T::Response::new(MOCK_ID.into(), MOCK_MODEL.into(), created, 0, 0);
-    let mut chunks = pin!(processor.into_protocol_stream(mock_inference()));
+    let mut chunks = pin!(processor.into_protocol_stream(inference));
     while let Some(chunk) = chunks.next().await {
         let chunk = chunk.map_err(|error| ConversionError::internal(error.to_string()))?;
         response.accumulate(chunk);
@@ -252,12 +256,25 @@ fn image_error(error: ImageError) -> ConversionError {
     }
 }
 
-fn mock_inference() -> impl Stream<Item = InferenceChunk> + Send {
-    tokio_stream::iter(vec![
-        InferenceChunk::Ready {
-            system_fingerprint: None,
-            prompt_usage: PromptUsage::default(),
-        },
+fn mock_inference(options: &ParsingOptions) -> impl Stream<Item = InferenceChunk> + Send + use<> {
+    let mut chunks = vec![InferenceChunk::Ready {
+        system_fingerprint: None,
+        prompt_usage: PromptUsage::default(),
+    }];
+    if !options.starts_in_tool_calls
+        && options
+            .thinking_initial_stage
+            .is_some_and(|stage| stage.starts_in_reasoning())
+    {
+        chunks.push(InferenceChunk::Text {
+            content: options
+                .special_tokens
+                .token(SpecialToken::ThinkingEnd)
+                .to_owned(),
+            token_count: 1,
+        });
+    }
+    chunks.extend([
         InferenceChunk::Text {
             content: "Hello ".to_string(),
             token_count: 1,
@@ -269,5 +286,105 @@ fn mock_inference() -> impl Stream<Item = InferenceChunk> + Send {
         InferenceChunk::Finish {
             finish_reason: InferenceFinishReason::Stop,
         },
-    ])
+    ]);
+    tokio_stream::iter(chunks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    async fn assert_mock_answer<T>(
+        input: Value,
+        delta_pointer: &str,
+        delta_type: Option<&str>,
+        answer_pointer: &str,
+    ) -> Value
+    where
+        T: ProtocolRequest + DeserializeOwned,
+        T::Response: Serialize,
+        <<T::Response as ProtocolResponse>::ChunkGenerator as ChunkGenerator>::Chunk:
+            Serialize + Send,
+    {
+        let request = serde_json::from_value::<T>(input)
+            .unwrap()
+            .convert(conversion_options())
+            .unwrap();
+        let inference = mock_inference(&request.parsing_options);
+        let generator = T::chunk_generator(&request, MOCK_ID.into(), MOCK_MODEL.into());
+        let processor = StreamProcessor::new(generator, request.parsing_options);
+        let mut response = T::Response::new(MOCK_ID.into(), MOCK_MODEL.into(), 0, 0, 0);
+        let mut chunks = pin!(processor.into_protocol_stream(inference));
+        let mut streamed_answer = String::new();
+        while let Some(chunk) = chunks.next().await {
+            let chunk = chunk.unwrap();
+            let event = serde_json::to_value(&chunk).unwrap();
+            if delta_type.is_none_or(|kind| event["type"] == kind)
+                && let Some(fragment) = event.pointer(delta_pointer).and_then(Value::as_str)
+            {
+                streamed_answer.push_str(fragment);
+            }
+            response.accumulate(chunk);
+        }
+        assert_eq!(streamed_answer, "Hello world!");
+        let response = serde_json::to_value(response).unwrap();
+        assert_eq!(
+            response.pointer(answer_pointer),
+            Some(&json!("Hello world!"))
+        );
+        response
+    }
+
+    #[tokio::test]
+    async fn chat_mock_answers_in_default_thinking_mode() {
+        assert_mock_answer::<ChatCompletionRequest>(
+            json!({"model":"deepseek-flash","messages":[{"role":"user","content":"Hi"}]}),
+            "/choices/0/delta/content",
+            None,
+            "/choices/0/message/content",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn responses_mock_answers_in_default_thinking_mode() {
+        let response = assert_mock_answer::<ResponsesRequest>(
+            json!({"model":"deepseek-flash","input":"Hi"}),
+            "/delta",
+            Some("response.output_text.delta"),
+            "/output/0/content/0/text",
+        )
+        .await;
+        assert_eq!(response["output"][0]["type"], "message");
+    }
+
+    #[tokio::test]
+    async fn messages_mock_answers_in_default_thinking_mode() {
+        assert_mock_answer::<MessagesRequest>(
+            json!({"model":"deepseek-flash","messages":[{"role":"user","content":"Hi"}],"max_tokens":32}),
+            "/delta/text",
+            None,
+            "/content/1/text",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mock_adds_no_marker_after_reasoning_or_when_thinking_is_disabled() {
+        for initial_stage in [
+            None,
+            Some(deepseek_recipe::stream::ThinkingInitialStage::ContentContinuation),
+        ] {
+            let options = ParsingOptions {
+                thinking_initial_stage: initial_stage,
+                ..ParsingOptions::default()
+            };
+            let chunks: Vec<_> = mock_inference(&options).collect().await;
+            assert_eq!(chunks.len(), 4);
+            assert!(
+                matches!(&chunks[1], InferenceChunk::Text { content, .. } if content == "Hello ")
+            );
+        }
+    }
 }
