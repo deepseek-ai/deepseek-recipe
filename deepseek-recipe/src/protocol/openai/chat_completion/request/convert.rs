@@ -56,16 +56,6 @@ impl ProtocolRequest for ChatCompletionRequest {
             validate_tool_name(&tool.function.name, &format!("tools[{index}].function"))?;
         }
         let has_tools = !tools.is_empty();
-        let has_tool_context = has_tools
-            || self.messages.iter().any(|message| {
-                matches!(
-                    message,
-                    ChatCompletionRequestMessage::Assistant {
-                        tool_calls: Some(_),
-                        ..
-                    } | ChatCompletionRequestMessage::Tool { .. }
-                )
-            });
         let image_token = options.special_tokens.token(SpecialToken::Image);
         let mut messages = transform_messages(self.messages, image_token, model_version)?;
         normalize_reasoning_content(
@@ -95,7 +85,8 @@ impl ProtocolRequest for ChatCompletionRequest {
                 "response_format json_object should not be used with prefix",
             ));
         }
-        if has_tool_context && is_prefix_continuation {
+        // Historical tool calls have already been matched to their results.
+        if has_tools && is_prefix_continuation {
             return Err(ConversionError::bad_request(
                 "Function call should not be used with prefix",
             ));
@@ -589,6 +580,96 @@ fn validate_api_params(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn prefix_request_after_tool_result() -> Value {
+        json!({
+            "model": "DeepSeek-V4-Pro",
+            "messages": [
+                {"role": "user", "content": "What is the total?"},
+                {"role": "assistant", "tool_calls": [{
+                    "id": "call_total",
+                    "type": "function",
+                    "function": {"name": "calculate", "arguments": "{}"}
+                }]},
+                {"role": "tool", "tool_call_id": "call_total", "content": "42"},
+                {"role": "assistant", "content": "The total is", "prefix": true}
+            ]
+        })
+    }
+
+    fn convert_prefix_request(input: Value) -> Result<ConversationRequest, ConversionError> {
+        let request: ChatCompletionRequest = serde_json::from_value(input).unwrap();
+        request.convert(ConversionOptions::default())
+    }
+
+    #[test]
+    fn continues_text_after_a_completed_tool_call() {
+        let request = convert_prefix_request(prefix_request_after_tool_result()).unwrap();
+
+        assert!(request.conversation.tools.is_empty());
+        assert!(!request.parsing_options.parse_tool_calls);
+        assert!(matches!(
+            request.parsing_options.thinking_initial_stage,
+            Some(ThinkingInitialStage::ContentContinuation)
+        ));
+        assert!(matches!(
+            &request.conversation.messages[2],
+            InputMessage::Tool { tool_call_id: Some(id), content, .. }
+                if id == "call_total" && content.as_str() == "42"
+        ));
+        assert!(matches!(
+            request.conversation.messages.last(),
+            Some(InputMessage::Assistant { content, prefix: true, tool_calls: None, .. })
+                if content == "The total is"
+        ));
+    }
+
+    #[test]
+    fn still_rejects_prefix_with_tool_definitions() {
+        let mut input = prefix_request_after_tool_result();
+        input["tools"] = json!([{
+            "type": "function",
+            "function": {"name": "calculate", "parameters": {"type": "object"}}
+        }]);
+
+        let error = convert_prefix_request(input).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Function call should not be used with prefix"
+        );
+    }
+
+    #[test]
+    fn still_requires_a_result_before_continuing_an_answer() {
+        let mut input = prefix_request_after_tool_result();
+        input["messages"].as_array_mut().unwrap().remove(2);
+
+        let error = convert_prefix_request(input).unwrap_err();
+        assert!(error.to_string().contains("insufficient tool messages"));
+    }
+
+    #[test]
+    fn still_rejects_a_result_for_a_different_tool_call() {
+        let mut input = prefix_request_after_tool_result();
+        input["messages"][2]["tool_call_id"] = json!("other_call");
+
+        let error = convert_prefix_request(input).unwrap_err();
+        assert!(error.to_string().contains("did not have response messages"));
+    }
+
+    #[test]
+    fn still_rejects_prefix_on_the_tool_call_message() {
+        let mut input = prefix_request_after_tool_result();
+        input["messages"][1]["prefix"] = json!(true);
+
+        let error = convert_prefix_request(input).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("prefix set true with message which is not final")
+        );
+    }
 
     #[test]
     fn billing_headers_are_stripped_from_system_content() {
