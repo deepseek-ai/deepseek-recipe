@@ -34,6 +34,20 @@ impl Prompt {
         Self::default()
     }
 
+    /// Create an empty prompt with pre-allocated capacity for `text_capacity`
+    /// bytes and `special_capacity` special token ranges.
+    pub fn with_capacity(text_capacity: usize, special_capacity: usize) -> Self {
+        Self {
+            text: String::with_capacity(text_capacity),
+            special_ranges: Vec::with_capacity(special_capacity),
+        }
+    }
+
+    /// Reserve capacity for at least `additional` more bytes of text.
+    pub fn reserve(&mut self, additional: usize) {
+        self.text.reserve(additional);
+    }
+
     /// Create a prompt from one explicit special token.
     pub fn special(token: &str) -> Self {
         let mut prompt = Self::new();
@@ -102,6 +116,11 @@ impl Prompt {
         &self.text
     }
 
+    /// Return the byte length of the prompt text.
+    pub fn len(&self) -> usize {
+        self.text.len()
+    }
+
     /// Return whether the prompt has no text.
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
@@ -120,7 +139,10 @@ impl Prompt {
     /// Join prompts with a plain separator, keeping each prompt's special
     /// tokens.
     pub fn join(items: &[Self], sep: &str) -> Self {
-        let mut result = Self::new();
+        let text_cap: usize = items.iter().map(Self::len).sum::<usize>()
+            + sep.len() * items.len().saturating_sub(1);
+        let special_cap: usize = items.iter().map(|item| item.special_ranges.len()).sum();
+        let mut result = Self::with_capacity(text_cap, special_cap);
         for (index, item) in items.iter().enumerate() {
             if index > 0 {
                 result.push_plain(sep);

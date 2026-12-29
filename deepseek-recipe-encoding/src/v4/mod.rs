@@ -7,8 +7,7 @@ use aho_corasick::AhoCorasick;
 use deepseek_recipe_core::conversation::Conversation;
 use deepseek_recipe_core::messages::{InputMessage, ToolCall};
 use deepseek_recipe_core::multimodal::ImageSource;
-use deepseek_recipe_core::prompt;
-use deepseek_recipe_core::prompt::{Prompt, Special};
+use deepseek_recipe_core::prompt::Prompt;
 use deepseek_recipe_core::special_tokens::{SpecialToken, SpecialTokens, default_special_tokens};
 use deepseek_recipe_core::tools::{ToolChoice, ToolDefinition};
 
@@ -51,42 +50,55 @@ fn tool_definition_json(tool: &ToolDefinition) -> serde_json::Value {
     })
 }
 
-/// Return the instructions for the DSML tool call format, which precede the
-/// tool schemas in a tool prompt.
-fn tool_call_instructions(
+/// Append the instructions for the DSML tool call format, which precede the
+/// tool schemas in a tool prompt, directly into `prompt`.
+fn push_tool_call_instructions(
+    prompt: &mut Prompt,
     tokens: &dyn SpecialTokens,
     tool_calls_block_name: &str,
     tool_call_tag_name: &str,
     tool_parameter_tag_name: &str,
-) -> Prompt {
-    let dsml = Special(tokens.token(SpecialToken::Dsml));
-    let thinking_start = Special(tokens.token(SpecialToken::ThinkingStart));
-    let thinking_end = Special(tokens.token(SpecialToken::ThinkingEnd));
-    prompt!(
-        r#"## Tools
+) {
+    let dsml = tokens.token(SpecialToken::Dsml);
+    let thinking_start = tokens.token(SpecialToken::ThinkingStart);
+    let thinking_end = tokens.token(SpecialToken::ThinkingEnd);
 
-You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<{dsml}{tool_calls_block_name}>" block like the following:
-
-<{dsml}{tool_calls_block_name}>
-<{dsml}{tool_call_tag_name} name="$TOOL_NAME">
-<{dsml}{tool_parameter_tag_name} name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</{dsml}{tool_parameter_tag_name}>
-...
-</{dsml}{tool_call_tag_name}>
-<{dsml}{tool_call_tag_name} name="$TOOL_NAME2">
-...
-</{dsml}{tool_call_tag_name}>
-</{dsml}{tool_calls_block_name}>
-
-String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
-
-If thinking_mode is enabled (triggered by {thinking_start}), you MUST output your complete reasoning inside {thinking_start}...{thinking_end} BEFORE any tool calls or final response.
-
-Otherwise, output directly after {thinking_end} with tool calls or final response.
-
-### Available Tool Schemas
-
-"#
-    )
+    prompt.push_plain("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_calls_block_name);
+    prompt.push_plain(">\" block like the following:\n\n<");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_calls_block_name);
+    prompt.push_plain(">\n<");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_call_tag_name);
+    prompt.push_plain(" name=\"$TOOL_NAME\">\n<");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_parameter_tag_name);
+    prompt.push_plain(" name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_parameter_tag_name);
+    prompt.push_plain(">\n...\n</");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_call_tag_name);
+    prompt.push_plain(">\n<");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_call_tag_name);
+    prompt.push_plain(" name=\"$TOOL_NAME2\">\n...\n</");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_call_tag_name);
+    prompt.push_plain(">\n</");
+    prompt.push_special(dsml);
+    prompt.push_plain(tool_calls_block_name);
+    prompt.push_plain(">\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ");
+    prompt.push_special(thinking_start);
+    prompt.push_plain("), you MUST output your complete reasoning inside ");
+    prompt.push_special(thinking_start);
+    prompt.push_plain("...");
+    prompt.push_special(thinking_end);
+    prompt.push_plain(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ");
+    prompt.push_special(thinking_end);
+    prompt.push_plain(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
 }
 
 /// Return whether the conversation renders a tool prompt: tool choice is not
@@ -95,38 +107,79 @@ fn renders_tool_prompt(conversation: &Conversation) -> bool {
     conversation.tool_choice != ToolChoice::None && !conversation.tools.is_empty()
 }
 
-/// Return whether the last message is an assistant message with `prefix` set,
+/// Estimate `(text_capacity, special_range_capacity)` for pre-sizing the
+/// rendered [`Prompt`] buffer.
+fn estimate_prompt_capacity(conversation: &Conversation, renders_tool_prompt: bool) -> (usize, usize) {
+    let mut text_cap = 256usize;
+    let mut special_cap = 16usize;
+    if renders_tool_prompt {
+        text_cap += 1024 + conversation.tools.len() * 1024;
+        special_cap += 16;
+    }
+    for message in &conversation.messages {
+        special_cap += 4;
+        match message {
+            InputMessage::System { content, tools, .. } => {
+                text_cap += content.len() + 32;
+                special_cap += content.special_ranges().len();
+                if let Some(tools) = tools {
+                    text_cap += tools.len() * 256 + 32;
+                }
+            }
+            InputMessage::User { content, .. } => {
+                text_cap += content.len() + 32;
+                special_cap += content.special_ranges().len();
+            }
+            InputMessage::Tool { content, .. } => {
+                text_cap += content.len() + 64;
+                special_cap += content.special_ranges().len();
+            }
+            InputMessage::LatestReminder { content } => {
+                text_cap += content.len() + 32;
+            }
+            InputMessage::Assistant {
+                content,
+                reasoning_content,
+                tool_calls,
+                ..
+            } => {
+                text_cap += content.len() + 64;
+                if let Some(reasoning) = reasoning_content {
+                    text_cap += reasoning.len();
+                }
+                if let Some(tool_calls) = tool_calls {
+                    for tc in tool_calls {
+                        text_cap += tc.name.len() + tc.arguments.len() + 128;
+                        special_cap += 8;
+                    }
+                }
+            }
+        }
+    }
+    (text_cap, special_cap)
+}
+
+/// Return whether `message` is an assistant message with `prefix` set,
 /// which the prompt continues.
-fn is_prefix_continuation(messages: &[InputMessage]) -> bool {
-    matches!(
-        messages.last(),
-        Some(InputMessage::Assistant { prefix: true, .. })
-    )
+fn is_prefix_continuation_msg(message: Option<&InputMessage>) -> bool {
+    matches!(message, Some(InputMessage::Assistant { prefix: true, .. }))
 }
 
-/// Collect the image sources of system, user, and tool messages in prompt
-/// order.
-fn collect_image_sources(messages: &[InputMessage]) -> Vec<ImageSource> {
-    messages
-        .iter()
-        .filter_map(|message| match message {
-            InputMessage::System { image_sources, .. }
-            | InputMessage::User { image_sources, .. }
-            | InputMessage::Tool { image_sources, .. } => Some(image_sources.as_slice()),
-            _ => None,
-        })
-        .flatten()
-        .cloned()
-        .collect()
+/// Append any image sources from `message` into `out`.
+fn push_image_sources(out: &mut Vec<ImageSource>, message: &InputMessage) {
+    match message {
+        InputMessage::System { image_sources, .. }
+        | InputMessage::User { image_sources, .. }
+        | InputMessage::Tool { image_sources, .. } => {
+            out.extend(image_sources.iter().cloned());
+        }
+        _ => {}
+    }
 }
 
-/// Build a [`RenderedPrompt`] from `prompt` and the image sources of
-/// `messages`.
-///
-/// The caller must pass the normalized messages that produced `prompt`, so
-/// that the image sources follow placeholder order.
-fn into_rendered_prompt(prompt: Prompt, messages: &[InputMessage]) -> RenderedPrompt {
-    let image_sources = collect_image_sources(messages);
+/// Build a [`RenderedPrompt`] from `prompt` and `image_sources` already
+/// collected in normalized placeholder order.
+fn into_rendered_prompt(prompt: Prompt, image_sources: Vec<ImageSource>) -> RenderedPrompt {
     let (prompt, special_ranges) = prompt.into_parts();
     RenderedPrompt {
         prompt,
@@ -185,16 +238,23 @@ impl EncodingComponents {
         Self::with_mapping(self.tokenizer, Arc::new(tokens))
     }
 
-    /// Return the explicit special token fragment for `token`, spelled as the
-    /// mapping defines it.
-    fn special(&self, token: SpecialToken) -> Special<&str> {
-        Special(self.special_tokens.token(token))
+    /// Return the spelling of `token` in the configured mapping.
+    fn token(&self, token: SpecialToken) -> &str {
+        self.special_tokens.token(token)
+    }
+
+    /// Append `token` as an explicit special token directly into `prompt`.
+    fn push_special(&self, prompt: &mut Prompt, token: SpecialToken) {
+        prompt.push_special(self.special_tokens.token(token));
     }
 
     /// Append assistant content or reasoning content to `prompt`: each
     /// assistant special token in it as an explicit special token, the rest as
     /// plain text.
     fn push_assistant_content(&self, prompt: &mut Prompt, content: &str) {
+        if content.is_empty() {
+            return;
+        }
         let mut cursor = 0;
         for matched in self.assistant_special_tokens.find_iter(content) {
             prompt.push_plain(&content[cursor..matched.start()]);
