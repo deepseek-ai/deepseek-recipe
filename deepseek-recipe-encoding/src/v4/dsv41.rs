@@ -1,7 +1,7 @@
 //! The DeepSeek V4.1 prompt encoding, [`DeepseekV41Encoding`].
 
 use deepseek_recipe_core::conversation::{Conversation, ReasoningEffort, ResponseFormat};
-use deepseek_recipe_core::json::stringify_python_style;
+use deepseek_recipe_core::json::{stringify_python_style, write_python_style};
 use deepseek_recipe_core::messages::{InputMessage, ToolCall};
 use deepseek_recipe_core::prompt;
 use deepseek_recipe_core::prompt::Prompt;
@@ -10,7 +10,7 @@ use deepseek_recipe_core::tools::{ToolChoice, ToolDefinition};
 
 use super::{
     EncodingComponents, into_rendered_prompt, is_prefix_continuation, parse_tool_call_arguments,
-    renders_tool_prompt, tool_call_instructions, tool_definition_json,
+    renders_tool_prompt, tool_call_instructions, tool_definition_ref,
 };
 use crate::{EncodingError, PromptEncoding, RenderedPrompt, TokenizerEncoder};
 
@@ -68,12 +68,16 @@ impl DeepseekV41Encoding {
 
     /// Render the tool prompt. Tool schemas are plain text.
     fn render_tool_prompt(&self, tools: &[ToolDefinition]) -> Prompt {
-        let tools_json = tools
-            .iter()
-            .filter(|tool| !tool.defer_loading)
-            .map(|tool| stringify_python_style(&tool_definition_json(tool)))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let mut buf = Vec::with_capacity(tools.len().saturating_mul(1024));
+        let mut first = true;
+        for tool in tools.iter().filter(|tool| !tool.defer_loading) {
+            if !first {
+                buf.push(b'\n');
+            }
+            first = false;
+            write_python_style(&mut buf, &tool_definition_ref(tool));
+        }
+        let tools_json = String::from_utf8(buf).expect("JSON serialization produces UTF-8");
         let mut prompt = tool_call_instructions(
             self.components.special_tokens.as_ref(),
             TOOL_CALLS_BLOCK_NAME,
@@ -171,12 +175,19 @@ impl DeepseekV41Encoding {
                 }
                 prompt += content;
                 if let Some(tools) = tools.as_ref().filter(|tools| !tools.is_empty()) {
-                    let schemas = tools
-                        .iter()
-                        .map(|tool| stringify_python_style(&tool_definition_json(tool)))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    prompt.push_plain(format!("\n\n### Updated Tool Schemas\n\n{schemas}"));
+                    let header = b"\n\n### Updated Tool Schemas\n\n";
+                    let mut buf =
+                        Vec::with_capacity(header.len() + tools.len().saturating_mul(1024));
+                    buf.extend_from_slice(header);
+                    for (idx, tool) in tools.iter().enumerate() {
+                        if idx > 0 {
+                            buf.push(b'\n');
+                        }
+                        write_python_style(&mut buf, &tool_definition_ref(tool));
+                    }
+                    prompt.push_plain(
+                        String::from_utf8(buf).expect("JSON serialization produces UTF-8"),
+                    );
                 }
             }
             InputMessage::User { content, .. } => {
@@ -250,14 +261,13 @@ impl PromptEncoding for DeepseekV41Encoding {
     fn render_conversation(&self, conversation: &Conversation) -> RenderedPrompt {
         let mut messages = normalize_messages(&conversation.messages);
         let renders_tool_prompt = renders_tool_prompt(conversation);
-        let response_format = match &conversation.response_format {
-            ResponseFormat::Text | ResponseFormat::Regex(_) => None,
-            ResponseFormat::JsonObject => Some(serde_json::json!({"type": "json_object"})),
-            ResponseFormat::JsonSchema(schema) => Some(schema.clone()),
-        };
+        let has_response_format = matches!(
+            conversation.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
+        );
         // The tool prompt and the response format are appended to the first
         // system message, after its content.
-        if renders_tool_prompt || response_format.is_some() {
+        if renders_tool_prompt || has_response_format {
             if !matches!(messages.first(), Some(InputMessage::System { .. })) {
                 messages.insert(
                     0,
@@ -275,11 +285,19 @@ impl PromptEncoding for DeepseekV41Encoding {
                 let tool_prompt = self.render_tool_prompt(&conversation.tools);
                 *content += prompt!("\n\n{tool_prompt}");
             }
-            if let Some(schema) = response_format {
-                let schema = stringify_python_style(&schema);
-                *content += prompt!(
-                    "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
-                );
+            match &conversation.response_format {
+                ResponseFormat::JsonObject => {
+                    *content += prompt!(
+                        "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{{\"type\": \"json_object\"}}"
+                    );
+                }
+                ResponseFormat::JsonSchema(schema) => {
+                    let schema = stringify_python_style(schema);
+                    *content += prompt!(
+                        "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
+                    );
+                }
+                ResponseFormat::Text | ResponseFormat::Regex(_) => {}
             }
         }
         // Earlier reasoning content is rendered only with the tool prompt.

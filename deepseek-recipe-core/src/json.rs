@@ -95,6 +95,24 @@ impl Formatter for PythonStyleFormatter {
     }
 }
 
+/// Serialize `value` with spaced separators and Python-style negative float
+/// exponents, appending the UTF-8 JSON bytes to `buf`.
+pub fn write_python_style<T: Serialize + ?Sized>(buf: &mut Vec<u8>, value: &T) {
+    let mut ser = serde_json::ser::Serializer::with_formatter(buf, PythonStyleFormatter);
+    value
+        .serialize(&mut ser)
+        .expect("JSON values serialize to memory");
+}
+
+/// Serialize `value` with spaced separators, appending the UTF-8 JSON bytes to
+/// `buf`.
+pub fn write_spaced<T: Serialize + ?Sized>(buf: &mut Vec<u8>, value: &T) {
+    let mut ser = serde_json::ser::Serializer::with_formatter(buf, SpacedFormatter);
+    value
+        .serialize(&mut ser)
+        .expect("JSON values serialize to memory");
+}
+
 /// Serialize JSON with spaced separators and Python-style negative float
 /// exponents. Non-ASCII text remains unescaped; other string and number
 /// formatting follows `serde_json`.
@@ -103,10 +121,7 @@ impl Formatter for PythonStyleFormatter {
 /// JSON.
 pub fn stringify_python_style(value: &serde_json::Value) -> String {
     let mut buf = Vec::with_capacity(128);
-    let mut ser = serde_json::ser::Serializer::with_formatter(&mut buf, PythonStyleFormatter);
-    value
-        .serialize(&mut ser)
-        .expect("JSON values serialize to memory");
+    write_python_style(&mut buf, value);
     String::from_utf8(buf).expect("JSON serialization produces UTF-8")
 }
 
@@ -114,10 +129,7 @@ pub fn stringify_python_style(value: &serde_json::Value) -> String {
 /// text follow `serde_json`.
 pub fn stringify_spaced(value: &serde_json::Value) -> String {
     let mut buf = Vec::with_capacity(128);
-    let mut ser = serde_json::ser::Serializer::with_formatter(&mut buf, SpacedFormatter);
-    value
-        .serialize(&mut ser)
-        .expect("JSON values serialize to memory");
+    write_spaced(&mut buf, value);
     String::from_utf8(buf).expect("JSON serialization produces UTF-8")
 }
 

@@ -1,7 +1,7 @@
 //! The DeepSeek V4 prompt encoding, [`DeepseekV4Encoding`].
 
 use deepseek_recipe_core::conversation::{Conversation, ReasoningEffort, ResponseFormat};
-use deepseek_recipe_core::json::stringify_spaced;
+use deepseek_recipe_core::json::{stringify_spaced, write_spaced};
 use deepseek_recipe_core::messages::{InputMessage, ToolCall};
 use deepseek_recipe_core::prompt;
 use deepseek_recipe_core::prompt::Prompt;
@@ -10,7 +10,7 @@ use deepseek_recipe_core::tools::{ToolChoice, ToolDefinition};
 
 use super::{
     EncodingComponents, into_rendered_prompt, is_prefix_continuation, parse_tool_call_arguments,
-    renders_tool_prompt, tool_call_instructions, tool_definition_json,
+    renders_tool_prompt, tool_call_instructions, tool_definition_ref,
 };
 use crate::{EncodingError, PromptEncoding, RenderedPrompt, TokenizerEncoder};
 
@@ -67,16 +67,19 @@ impl DeepseekV4Encoding {
 
     /// Render the tool prompt. Tool schemas are plain text.
     fn render_tool_prompt(&self, tools: &[ToolDefinition]) -> Prompt {
+        let mut buf = Vec::with_capacity(tools.len().saturating_mul(1024));
+        for tool in tools.iter().filter(|tool| !tool.defer_loading) {
+            write_spaced(&mut buf, &tool_definition_ref(tool));
+            buf.push(b'\n');
+        }
+        let tools_json = String::from_utf8(buf).expect("JSON serialization produces UTF-8");
         let mut prompt = tool_call_instructions(
             self.components.special_tokens.as_ref(),
             "tool_calls",
             "invoke",
             "parameter",
         );
-        for tool in tools.iter().filter(|tool| !tool.defer_loading) {
-            prompt.push_plain(stringify_spaced(&tool_definition_json(tool)));
-            prompt.push_plain("\n");
-        }
+        prompt.push_plain(tools_json);
         prompt.push_plain(
             "\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
         );
