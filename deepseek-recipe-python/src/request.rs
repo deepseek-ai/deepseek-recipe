@@ -1,13 +1,13 @@
 //! Python representations of Rust protocol requests and conversion results.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use deepseek_recipe::anthropic::MessagesRequest;
 use deepseek_recipe::openai::{ChatCompletionRequest, ResponsesRequest};
 use deepseek_recipe::request::{
-    ConversationRequest, ConversionOptions, DEFAULT_MAX_TOKENS_UPPER_BOUND, InferenceOptions,
-    ModelVersion, OutputConstraint, ProtocolRequest, ReasoningContentBehavior, WebSearchBehavior,
+    ConversationRequest, ConversionOptions, DEFAULT_MAX_TOKENS_UPPER_BOUND, ModelVersion,
+    OutputConstraint, ProtocolRequest, ReasoningContentBehavior, WebSearchBehavior,
 };
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -374,7 +374,8 @@ pub(crate) struct PyInferenceOptions {
 }
 
 impl PyInferenceOptions {
-    fn from_core(options: &InferenceOptions) -> Self {
+    fn from_core(request: &Arc<ConversationRequest>) -> Self {
+        let options = &request.inference_options;
         Self {
             max_tokens: options.max_tokens,
             temperature: options.temperature,
@@ -385,7 +386,7 @@ impl PyInferenceOptions {
             output_constraint: options
                 .output_constraint
                 .as_ref()
-                .map(PyOutputConstraint::from_core),
+                .map(|constraint| PyOutputConstraint::from_core(constraint, Arc::clone(request))),
         }
     }
 }
@@ -393,38 +394,53 @@ impl PyInferenceOptions {
 /// A constraint on the model output that the backend can enforce by
 /// constrained decoding, as a kind name and a constraint string.
 #[derive(Clone)]
-#[pyclass(
-    name = "OutputConstraint",
-    module = "deepseek_recipe._native",
-    frozen,
-    get_all
-)]
+#[pyclass(name = "OutputConstraint", module = "deepseek_recipe._native", frozen)]
 pub(crate) struct PyOutputConstraint {
-    /// The constraint kind: `json`, `regex`, `tool_call`, or
-    /// `tool_call_required`.
-    kind: String,
-    /// The constraint string: the schema as compact JSON, the regular
-    /// expression, the tool list as a compact JSON array of Chat Completions
-    /// function tools with `defer_loading: true` on deferred tools, or an
-    /// empty string for any JSON value.
-    schema: String,
+    kind: &'static str,
+    request: Arc<ConversationRequest>,
+    schema: Arc<OnceLock<String>>,
 }
 
 impl PyOutputConstraint {
-    fn from_core(constraint: &OutputConstraint) -> Self {
+    fn from_core(constraint: &OutputConstraint, request: Arc<ConversationRequest>) -> Self {
         Self {
-            kind: constraint.kind().to_string(),
-            schema: constraint.schema(),
+            kind: constraint.kind(),
+            request,
+            schema: Arc::new(OnceLock::new()),
         }
     }
 }
 
 #[pymethods]
 impl PyOutputConstraint {
+    /// The constraint kind: `json`, `regex`, `tool_call`, or
+    /// `tool_call_required`.
+    #[getter]
+    fn kind(&self) -> &str {
+        self.kind
+    }
+
+    /// The constraint string: the schema as compact JSON, the regular
+    /// expression, the tool list as a compact JSON array of Chat Completions
+    /// function tools with `defer_loading: true` on deferred tools, or an
+    /// empty string for any JSON value.
+    #[getter]
+    fn schema(&self) -> &str {
+        self.schema.get_or_init(|| {
+            self.request
+                .inference_options
+                .output_constraint
+                .as_ref()
+                .expect("PyOutputConstraint is only constructed when output_constraint is Some")
+                .schema()
+        })
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "OutputConstraint(kind={:?}, schema={:?})",
-            self.kind, self.schema
+            self.kind,
+            self.schema()
         )
     }
 }
@@ -436,7 +452,7 @@ impl PyOutputConstraint {
     frozen
 )]
 pub(crate) struct PyConversationRequest {
-    pub(crate) inner: ConversationRequest,
+    pub(crate) inner: Arc<ConversationRequest>,
 }
 
 #[pymethods]
@@ -446,7 +462,10 @@ impl PyConversationRequest {
     #[new]
     fn new(conversation: &PyConversation, model_version: PyModelVersion) -> Self {
         Self {
-            inner: ConversationRequest::new(conversation.inner.clone(), model_version.to_core()),
+            inner: Arc::new(ConversationRequest::new(
+                conversation.inner.clone(),
+                model_version.to_core(),
+            )),
         }
     }
 
@@ -459,7 +478,7 @@ impl PyConversationRequest {
     /// Inference parameters for the backend.
     #[getter]
     fn inference_options(&self) -> PyInferenceOptions {
-        PyInferenceOptions::from_core(&self.inner.inference_options)
+        PyInferenceOptions::from_core(&self.inner)
     }
 
     /// Settings for parsing the model output.
@@ -554,7 +573,9 @@ macro_rules! protocol_request {
                 let inner = py
                     .detach(|| request.convert(options))
                     .map_err(|error| request_error(py, error))?;
-                Ok(PyConversationRequest { inner })
+                Ok(PyConversationRequest {
+                    inner: Arc::new(inner),
+                })
             }
 
             /// Construct this protocol's chunk generator from the resolved
