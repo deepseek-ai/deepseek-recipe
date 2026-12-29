@@ -101,25 +101,45 @@ impl OutputConstraint {
             } => schema.to_string(),
             Self::Regex(regex) => regex.clone(),
             Self::ToolCalls { tools, .. } => {
-                let tools: Vec<serde_json::Value> = tools
-                    .iter()
-                    .map(|tool| {
-                        let mut definition = serde_json::json!({
-                            "type": "function",
-                            "function": {
-                                "name": tool.name,
-                                "description": tool.description,
-                                "parameters": tool.parameters,
-                                "strict": tool.strict,
-                            },
-                        });
-                        if tool.defer_loading {
-                            definition["defer_loading"] = serde_json::json!(true);
+                #[derive(serde::Serialize)]
+                struct FunctionRef<'a> {
+                    name: &'a str,
+                    description: &'a Option<String>,
+                    parameters: &'a serde_json::Value,
+                    strict: Option<bool>,
+                }
+                #[derive(serde::Serialize)]
+                struct ToolRef<'a> {
+                    r#type: &'static str,
+                    function: FunctionRef<'a>,
+                    #[serde(skip_serializing_if = "std::ops::Not::not")]
+                    defer_loading: bool,
+                }
+                struct ToolListRef<'a>(&'a [ToolDefinition]);
+                impl serde::Serialize for ToolListRef<'_> {
+                    fn serialize<S: serde::Serializer>(
+                        &self,
+                        serializer: S,
+                    ) -> Result<S::Ok, S::Error> {
+                        use serde::ser::SerializeSeq;
+                        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                        for tool in self.0 {
+                            seq.serialize_element(&ToolRef {
+                                r#type: "function",
+                                function: FunctionRef {
+                                    name: &tool.name,
+                                    description: &tool.description,
+                                    parameters: &tool.parameters,
+                                    strict: tool.strict,
+                                },
+                                defer_loading: tool.defer_loading,
+                            })?;
                         }
-                        definition
-                    })
-                    .collect();
-                serde_json::Value::Array(tools).to_string()
+                        seq.end()
+                    }
+                }
+                serde_json::to_string(&ToolListRef(tools))
+                    .expect("tool definitions serialize to JSON")
             }
         }
     }
@@ -289,3 +309,36 @@ impl std::fmt::Display for ConversionError {
 }
 
 impl std::error::Error for ConversionError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_calls_schema_preserves_field_order_and_defer_loading() {
+        let constraint = OutputConstraint::ToolCalls {
+            tools: vec![
+                ToolDefinition {
+                    name: "search".to_string(),
+                    description: Some("Search docs".to_string()),
+                    parameters: serde_json::json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+                    strict: Some(true),
+                    defer_loading: false,
+                },
+                ToolDefinition {
+                    name: "fetch".to_string(),
+                    description: None,
+                    parameters: serde_json::json!({"type": "object"}),
+                    strict: None,
+                    defer_loading: true,
+                },
+            ],
+            required: false,
+        };
+
+        assert_eq!(
+            constraint.schema(),
+            r#"[{"type":"function","function":{"name":"search","description":"Search docs","parameters":{"type":"object","properties":{"q":{"type":"string"}}},"strict":true}},{"type":"function","function":{"name":"fetch","description":null,"parameters":{"type":"object"},"strict":null},"defer_loading":true}]"#
+        );
+    }
+}
