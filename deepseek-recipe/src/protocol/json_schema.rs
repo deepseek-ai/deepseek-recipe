@@ -4,9 +4,13 @@
 //! lists all of its properties as required and forbids additional properties.
 //! Non-strict schemas are only validated; see [`validate_schema`].
 
+use std::collections::{HashSet, VecDeque};
+use std::sync::{LazyLock, Mutex};
+
 use deepseek_recipe_macros::UntaggedDeserialize;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
+use xxhash_rust::xxh3::Xxh3;
 
 use crate::request::ConversionError;
 
@@ -252,17 +256,119 @@ impl JsonSchemaType {
     }
 }
 
+const SCHEMA_CACHE_SHARDS: usize = 16;
+const SCHEMA_CACHE_SHARD_CAP: usize = 256;
+
+struct SchemaValidationShard {
+    set: HashSet<u128>,
+    order: VecDeque<u128>,
+}
+
+impl SchemaValidationShard {
+    fn new() -> Self {
+        Self {
+            set: HashSet::with_capacity(SCHEMA_CACHE_SHARD_CAP),
+            order: VecDeque::with_capacity(SCHEMA_CACHE_SHARD_CAP),
+        }
+    }
+
+    fn contains(&self, digest: u128) -> bool {
+        self.set.contains(&digest)
+    }
+
+    fn insert(&mut self, digest: u128) {
+        if !self.set.insert(digest) {
+            return;
+        }
+        if self.order.len() == SCHEMA_CACHE_SHARD_CAP
+            && let Some(evicted) = self.order.pop_front()
+        {
+            self.set.remove(&evicted);
+        }
+        self.order.push_back(digest);
+    }
+}
+
+static VALID_SCHEMA_CACHE: LazyLock<[Mutex<SchemaValidationShard>; SCHEMA_CACHE_SHARDS]> =
+    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(SchemaValidationShard::new())));
+
+fn hash_json_value(hasher: &mut Xxh3, value: &serde_json::Value) {
+    match value {
+        serde_json::Value::Null => hasher.update(&[0]),
+        serde_json::Value::Bool(false) => hasher.update(&[1]),
+        serde_json::Value::Bool(true) => hasher.update(&[2]),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                hasher.update(&[30]);
+                hasher.update(&i.to_le_bytes());
+            } else if let Some(u) = n.as_u64() {
+                hasher.update(&[31]);
+                hasher.update(&u.to_le_bytes());
+            } else if let Some(f) = n.as_f64() {
+                hasher.update(&[32]);
+                hasher.update(&f.to_bits().to_le_bytes());
+            }
+        }
+        serde_json::Value::String(s) => {
+            hasher.update(&[4]);
+            hasher.update(&(s.len() as u64).to_le_bytes());
+            hasher.update(s.as_bytes());
+        }
+        serde_json::Value::Array(arr) => {
+            hasher.update(&[5]);
+            hasher.update(&(arr.len() as u64).to_le_bytes());
+            for item in arr {
+                hash_json_value(hasher, item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            hasher.update(&[6]);
+            hasher.update(&(map.len() as u64).to_le_bytes());
+            for (k, v) in map {
+                hasher.update(&(k.len() as u64).to_le_bytes());
+                hasher.update(k.as_bytes());
+                hash_json_value(hasher, v);
+            }
+        }
+    }
+}
+
+fn schema_digest(schema: &serde_json::Value) -> u128 {
+    let mut hasher = Xxh3::new();
+    hash_json_value(&mut hasher, schema);
+    hasher.digest128()
+}
+
 /// Validate `schema` as a JSON Schema with remote references disabled.
+///
+/// Valid schemas are cached in a bounded process-wide sharded cache keyed by
+/// their 128-bit structural XXH3 digest so repeated agent tool schemas avoid
+/// recompiling the `jsonschema` validator on every request. Invalid schemas
+/// are never cached.
 ///
 /// # Errors
 ///
 /// Returns the message of the `jsonschema` crate for an invalid schema.
 pub(crate) fn validate_schema(schema: &serde_json::Value) -> Result<(), String> {
+    let digest = schema_digest(schema);
+    let shard = &VALID_SCHEMA_CACHE[(digest as usize) & (SCHEMA_CACHE_SHARDS - 1)];
+    if shard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(digest)
+    {
+        return Ok(());
+    }
     jsonschema::options()
         .offline()
         .build(schema)
         .map(|_| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    shard
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(digest);
+    Ok(())
 }
 
 /// Normalize a strict schema value.
@@ -295,6 +401,25 @@ mod tests {
     fn normalize(schema: serde_json::Value) -> Result<serde_json::Value, String> {
         normalize_strict_schema(schema, true, |err| err.to_string(), "top level")
             .map_err(|err| err.to_string())
+    }
+
+    #[test]
+    fn validate_schema_caches_valid_and_rejects_invalid() {
+        let valid = json!({
+            "type": "object",
+            "properties": {"q": {"type": "string"}},
+            "required": ["q"],
+        });
+        assert!(validate_schema(&valid).is_ok());
+        assert!(validate_schema(&valid).is_ok());
+
+        let invalid = json!({"type": "not_a_valid_json_schema_type"});
+        assert!(validate_schema(&invalid).is_err());
+        assert!(validate_schema(&invalid).is_err());
+
+        let a = json!({"type": "object", "title": "ab", "description": "c"});
+        let b = json!({"type": "object", "title": "a", "description": "bc"});
+        assert_ne!(schema_digest(&a), schema_digest(&b));
     }
 
     #[test]
