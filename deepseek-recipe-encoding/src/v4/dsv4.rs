@@ -3,14 +3,14 @@
 use deepseek_recipe_core::conversation::{Conversation, ReasoningEffort, ResponseFormat};
 use deepseek_recipe_core::json::stringify_spaced;
 use deepseek_recipe_core::messages::{InputMessage, ToolCall};
-use deepseek_recipe_core::prompt;
 use deepseek_recipe_core::prompt::Prompt;
 use deepseek_recipe_core::special_tokens::{SpecialToken, SpecialTokens};
 use deepseek_recipe_core::tools::{ToolChoice, ToolDefinition};
 
 use super::{
-    EncodingComponents, into_rendered_prompt, is_prefix_continuation, parse_tool_call_arguments,
-    renders_tool_prompt, tool_call_instructions, tool_definition_json,
+    EncodingComponents, estimate_prompt_capacity, into_rendered_prompt, is_prefix_continuation_msg,
+    parse_tool_call_arguments, push_image_sources, push_tool_call_instructions,
+    renders_tool_prompt, tool_definition_json,
 };
 use crate::{EncodingError, PromptEncoding, RenderedPrompt, TokenizerEncoder};
 
@@ -65,9 +65,10 @@ impl DeepseekV4Encoding {
         }
     }
 
-    /// Render the tool prompt. Tool schemas are plain text.
-    fn render_tool_prompt(&self, tools: &[ToolDefinition]) -> Prompt {
-        let mut prompt = tool_call_instructions(
+    /// Append the tool prompt directly into `prompt`. Tool schemas are plain text.
+    fn push_tool_prompt(&self, prompt: &mut Prompt, tools: &[ToolDefinition]) {
+        push_tool_call_instructions(
+            prompt,
             self.components.special_tokens.as_ref(),
             "tool_calls",
             "invoke",
@@ -80,28 +81,55 @@ impl DeepseekV4Encoding {
         prompt.push_plain(
             "\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
         );
-        prompt
     }
 
-    /// Append the DSML tool-call block of `tool_calls` to `prompt`.
+    /// Append the DSML tool-call block of `tool_calls` (sorted by ID) directly
+    /// into `prompt`.
     fn push_tool_calls(&self, prompt: &mut Prompt, tool_calls: &[ToolCall]) {
-        let dsml = self.components.special(SpecialToken::Dsml);
-        *prompt += prompt!("\n\n<{dsml}tool_calls>\n");
-        for tool_call in tool_calls {
-            let name = &tool_call.name;
-            *prompt += prompt!("<{dsml}invoke name=\"{name}\">\n");
+        let dsml = self.components.token(SpecialToken::Dsml);
+        prompt.push_plain("\n\n<");
+        prompt.push_special(dsml);
+        prompt.push_plain("tool_calls>\n");
+        let push_one = |prompt: &mut Prompt, tool_call: &ToolCall| {
+            prompt.push_plain("<");
+            prompt.push_special(dsml);
+            prompt.push_plain("invoke name=\"");
+            prompt.push_plain(&tool_call.name);
+            prompt.push_plain("\">\n");
             for (key, value) in &parse_tool_call_arguments(tool_call) {
-                let (is_str, value) = match value.as_str() {
-                    Some(value) => ("true", value.to_owned()),
-                    None => ("false", stringify_spaced(value)),
-                };
-                *prompt += prompt!(
-                    "<{dsml}parameter name=\"{key}\" string=\"{is_str}\">{value}</{dsml}parameter>\n"
-                );
+                prompt.push_plain("<");
+                prompt.push_special(dsml);
+                prompt.push_plain("parameter name=\"");
+                prompt.push_plain(key);
+                if let Some(value) = value.as_str() {
+                    prompt.push_plain("\" string=\"true\">");
+                    prompt.push_plain(value);
+                } else {
+                    prompt.push_plain("\" string=\"false\">");
+                    prompt.push_plain(stringify_spaced(value));
+                }
+                prompt.push_plain("</");
+                prompt.push_special(dsml);
+                prompt.push_plain("parameter>\n");
             }
-            *prompt += prompt!("</{dsml}invoke>\n");
+            prompt.push_plain("</");
+            prompt.push_special(dsml);
+            prompt.push_plain("invoke>\n");
+        };
+        if tool_calls.len() > 1 && !tool_calls.windows(2).all(|pair| pair[0].id <= pair[1].id) {
+            let mut sorted_indices: Vec<usize> = (0..tool_calls.len()).collect();
+            sorted_indices.sort_by(|&a, &b| tool_calls[a].id.cmp(&tool_calls[b].id));
+            for idx in sorted_indices {
+                push_one(prompt, &tool_calls[idx]);
+            }
+        } else {
+            for tool_call in tool_calls {
+                push_one(prompt, tool_call);
+            }
         }
-        *prompt += prompt!("</{dsml}tool_calls>");
+        prompt.push_plain("</");
+        prompt.push_special(dsml);
+        prompt.push_plain("tool_calls>");
     }
 }
 
@@ -118,18 +146,19 @@ impl PromptEncoding for DeepseekV4Encoding {
     }
 
     fn render_conversation(&self, conversation: &Conversation) -> RenderedPrompt {
-        let mut messages = normalize_messages(&conversation.messages);
+        let (system_indices, other_entries) = normalize_message_order(&conversation.messages);
         let renders_tool_prompt = renders_tool_prompt(conversation);
-        add_system_messages(
-            &mut messages,
-            renders_tool_prompt.then(|| self.render_tool_prompt(&conversation.tools)),
-            &conversation.response_format,
+        let has_response_format = matches!(
+            conversation.response_format,
+            ResponseFormat::JsonObject | ResponseFormat::JsonSchema(_)
         );
         // Earlier reasoning content is rendered only with the tool prompt.
         let drop_thinking = !renders_tool_prompt;
         let thinking_mode = conversation.thinking_mode;
 
-        let mut prompt = prompt!("{}", self.components.special(SpecialToken::Bos));
+        let (text_cap, special_cap) = estimate_prompt_capacity(conversation, renders_tool_prompt);
+        let mut prompt = Prompt::with_capacity(text_cap, special_cap);
+        self.components.push_special(&mut prompt, SpecialToken::Bos);
         if thinking_mode {
             match conversation.reasoning_effort {
                 Some(ReasoningEffort::Low) => {}
@@ -140,220 +169,246 @@ impl PromptEncoding for DeepseekV4Encoding {
             }
         }
 
+        let mut image_sources = Vec::new();
         let mut has_system = false;
+        for &sys_idx in &system_indices {
+            let message = &conversation.messages[sys_idx];
+            push_image_sources(&mut image_sources, message);
+            if let InputMessage::System { content, .. } = message {
+                if has_system {
+                    prompt.push_plain("\n\n");
+                }
+                prompt += content;
+                has_system = true;
+            }
+        }
+        if renders_tool_prompt || has_response_format {
+            // A conversation without a leading system message receives an empty
+            // one first, so the appended tool prompt / response format is
+            // always preceded by a blank line.
+            has_system = true;
+            if renders_tool_prompt {
+                if has_system {
+                    prompt.push_plain("\n\n");
+                }
+                self.push_tool_prompt(&mut prompt, &conversation.tools);
+            }
+            match &conversation.response_format {
+                ResponseFormat::Text | ResponseFormat::Regex(_) => {}
+                ResponseFormat::JsonObject => {
+                    prompt.push_plain("\n\n");
+                    prompt.push_plain(JSON_OBJECT_SYSTEM_PROMPT);
+                }
+                ResponseFormat::JsonSchema(schema) => {
+                    prompt.push_plain(
+                        "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n",
+                    );
+                    prompt.push_plain(stringify_spaced(schema));
+                }
+            }
+        }
+
         let mut previous_is_user = false;
         let mut previous_is_tool = false;
-        for (index, message) in messages.iter().enumerate() {
-            match message {
-                InputMessage::System { content, .. } => {
-                    if has_system {
-                        prompt.push_plain("\n\n");
+        let other_len = other_entries.len();
+        for (other_pos, entry) in other_entries.iter().enumerate() {
+            match entry {
+                NormalizedEntry::Single(msg_idx) => {
+                    let message = &conversation.messages[*msg_idx];
+                    push_image_sources(&mut image_sources, message);
+                    match message {
+                        InputMessage::User { content, .. } => {
+                            if previous_is_user || previous_is_tool {
+                                prompt.push_plain("\n\n");
+                            } else {
+                                self.components
+                                    .push_special(&mut prompt, SpecialToken::User);
+                            }
+                            prompt += content;
+                        }
+                        InputMessage::Assistant {
+                            content,
+                            reasoning_content,
+                            tool_calls,
+                            prefix,
+                        } => {
+                            self.components
+                                .push_special(&mut prompt, SpecialToken::Assistant);
+                            if let Some(reasoning_content) = reasoning_content
+                                && (*prefix || !drop_thinking)
+                            {
+                                self.components
+                                    .push_special(&mut prompt, SpecialToken::ThinkingStart);
+                                self.components
+                                    .push_assistant_content(&mut prompt, reasoning_content);
+                            }
+                            if !thinking_mode || !*prefix || !content.is_empty() {
+                                self.components
+                                    .push_special(&mut prompt, SpecialToken::ThinkingEnd);
+                            }
+                            self.components.push_assistant_content(&mut prompt, content);
+                            if let Some(tool_calls) = tool_calls {
+                                self.push_tool_calls(&mut prompt, tool_calls);
+                            }
+                            if other_pos + 1 < other_len || !*prefix {
+                                self.components.push_special(&mut prompt, SpecialToken::Eos);
+                            }
+                        }
+                        InputMessage::Tool { content, .. } => {
+                            if previous_is_tool {
+                                prompt.push_plain("\n\n");
+                            } else {
+                                self.components
+                                    .push_special(&mut prompt, SpecialToken::User);
+                            }
+                            prompt.push_plain("<tool_result>");
+                            prompt += content;
+                            prompt.push_plain("</tool_result>");
+                        }
+                        InputMessage::LatestReminder { content } => {
+                            self.components
+                                .push_special(&mut prompt, SpecialToken::LatestReminder);
+                            prompt.push_plain(content);
+                        }
+                        InputMessage::System { .. } => unreachable!(),
                     }
-                    prompt += content;
-                    has_system = true;
+                    previous_is_user = matches!(message, InputMessage::User { .. });
+                    previous_is_tool = matches!(message, InputMessage::Tool { .. });
                 }
-                InputMessage::User { content, .. } => {
+                NormalizedEntry::MergedUsers(indices) => {
                     if previous_is_user || previous_is_tool {
                         prompt.push_plain("\n\n");
                     } else {
-                        prompt += prompt!("{}", self.components.special(SpecialToken::User));
-                    }
-                    prompt += content;
-                }
-                InputMessage::Assistant {
-                    content,
-                    reasoning_content,
-                    tool_calls,
-                    prefix,
-                } => {
-                    prompt += prompt!("{}", self.components.special(SpecialToken::Assistant));
-                    if let Some(reasoning_content) = reasoning_content
-                        && (*prefix || !drop_thinking)
-                    {
-                        prompt +=
-                            prompt!("{}", self.components.special(SpecialToken::ThinkingStart));
                         self.components
-                            .push_assistant_content(&mut prompt, reasoning_content);
+                            .push_special(&mut prompt, SpecialToken::User);
                     }
-                    if !thinking_mode || !*prefix || !content.is_empty() {
-                        prompt += prompt!("{}", self.components.special(SpecialToken::ThinkingEnd));
+                    let mut has_non_empty = false;
+                    for &msg_idx in indices {
+                        let message = &conversation.messages[msg_idx];
+                        push_image_sources(&mut image_sources, message);
+                        if let InputMessage::User { content, .. } = message
+                            && !content.is_empty()
+                        {
+                            if has_non_empty {
+                                prompt.push_plain("\n\n");
+                            }
+                            prompt += content;
+                            has_non_empty = true;
+                        }
                     }
-                    self.components.push_assistant_content(&mut prompt, content);
-                    if let Some(tool_calls) = tool_calls {
-                        self.push_tool_calls(&mut prompt, tool_calls);
-                    }
-                    if index + 1 < messages.len() || !*prefix {
-                        prompt += prompt!("{}", self.components.special(SpecialToken::Eos));
-                    }
-                }
-                InputMessage::Tool { content, .. } => {
-                    if previous_is_tool {
-                        prompt.push_plain("\n\n");
-                    } else {
-                        prompt += prompt!("{}", self.components.special(SpecialToken::User));
-                    }
-                    prompt += prompt!("<tool_result>{content}</tool_result>");
-                }
-                InputMessage::LatestReminder { content } => {
-                    let latest_reminder = self.components.special(SpecialToken::LatestReminder);
-                    prompt += prompt!("{latest_reminder}{content}");
+                    previous_is_user = true;
+                    previous_is_tool = false;
                 }
             }
-            previous_is_user = matches!(message, InputMessage::User { .. });
-            previous_is_tool = matches!(message, InputMessage::Tool { .. });
         }
-        if !is_prefix_continuation(&messages) {
-            let assistant = self.components.special(SpecialToken::Assistant);
-            let thinking_marker = self.components.special(if thinking_mode {
-                SpecialToken::ThinkingStart
-            } else {
-                SpecialToken::ThinkingEnd
-            });
-            prompt += prompt!("{assistant}{thinking_marker}");
+        let last_message = other_entries.last().and_then(|entry| match entry {
+            NormalizedEntry::Single(idx) => Some(&conversation.messages[*idx]),
+            NormalizedEntry::MergedUsers(_) => None,
+        });
+        if !is_prefix_continuation_msg(last_message) {
+            self.components
+                .push_special(&mut prompt, SpecialToken::Assistant);
+            self.components.push_special(
+                &mut prompt,
+                if thinking_mode {
+                    SpecialToken::ThinkingStart
+                } else {
+                    SpecialToken::ThinkingEnd
+                },
+            );
         }
         if conversation.tool_choice == ToolChoice::Required && renders_tool_prompt {
-            let dsml = self.components.special(SpecialToken::Dsml);
-            prompt += prompt!("\n\n<{dsml}tool_calls>\n");
+            prompt.push_plain("\n\n<");
+            self.components.push_special(&mut prompt, SpecialToken::Dsml);
+            prompt.push_plain("tool_calls>\n");
         }
-        into_rendered_prompt(prompt, &messages)
+        into_rendered_prompt(prompt, image_sources)
     }
 }
 
-/// Merge messages into the shape the template renders.
+enum NormalizedEntry {
+    Single(usize),
+    MergedUsers(Vec<usize>),
+}
+
+/// Compute the normalized rendering order of `messages` as indices without
+/// cloning any [`InputMessage`].
 ///
 /// Non-empty system messages are moved to the start in their original order
 /// and empty ones are dropped. After the system messages are moved, adjacent
-/// user messages are joined into one message: a blank line separates their
-/// non-empty contents, and their image sources are concatenated. The tool
-/// calls of each assistant message are sorted by ID, and the messages that
-/// follow it, one per tool call, are sorted by tool call ID; a tool result
-/// without an ID sorts first, and messages that are not tool results follow
-/// the tool results in their original order.
-fn normalize_messages(messages: &[InputMessage]) -> Vec<InputMessage> {
-    let mut system_messages = Vec::new();
-    let mut other_messages: Vec<InputMessage> = Vec::new();
-    for message in messages.iter().cloned() {
-        match (other_messages.last_mut(), message) {
-            (
-                _,
-                InputMessage::System {
-                    content,
-                    image_sources,
-                    ..
-                },
-            ) => {
+/// user messages are grouped into one entry so their non-empty contents are
+/// joined with a blank line and their image sources are concatenated. The
+/// messages that follow each assistant message with tool calls, one per tool
+/// call, are sorted by tool call ID; a tool result without an ID sorts first,
+/// and messages that are not tool results follow the tool results in their
+/// original order.
+fn normalize_message_order(messages: &[InputMessage]) -> (Vec<usize>, Vec<NormalizedEntry>) {
+    let mut system_indices = Vec::new();
+    let mut other_entries: Vec<NormalizedEntry> = Vec::with_capacity(messages.len());
+    for (idx, message) in messages.iter().enumerate() {
+        match message {
+            InputMessage::System { content, .. } => {
                 if !content.is_empty() {
-                    system_messages.push(InputMessage::System {
-                        content,
-                        image_sources,
-                        tools: None,
-                    });
+                    system_indices.push(idx);
                 }
             }
-            (
-                Some(InputMessage::User {
-                    content: previous,
-                    image_sources: previous_image_sources,
-                }),
-                InputMessage::User {
-                    content,
-                    image_sources,
-                },
-            ) => {
-                if !content.is_empty() {
-                    if !previous.is_empty() {
-                        previous.push_plain("\n\n");
+            InputMessage::User { .. } => match other_entries.last_mut() {
+                Some(NormalizedEntry::MergedUsers(indices)) => indices.push(idx),
+                Some(entry @ NormalizedEntry::Single(_)) => {
+                    let NormalizedEntry::Single(prev_idx) = *entry else {
+                        unreachable!()
+                    };
+                    if matches!(messages[prev_idx], InputMessage::User { .. }) {
+                        *entry = NormalizedEntry::MergedUsers(vec![prev_idx, idx]);
+                    } else {
+                        other_entries.push(NormalizedEntry::Single(idx));
                     }
-                    *previous += content;
                 }
-                previous_image_sources.extend(image_sources);
-            }
-            (_, message) => other_messages.push(message),
+                None => other_entries.push(NormalizedEntry::Single(idx)),
+            },
+            _ => other_entries.push(NormalizedEntry::Single(idx)),
         }
     }
 
     let mut tool_result_ranges = Vec::new();
-    for (index, message) in other_messages.iter_mut().enumerate() {
-        if let InputMessage::Assistant {
-            tool_calls: Some(tool_calls),
-            ..
-        } = message
+    for (index, entry) in other_entries.iter().enumerate() {
+        if let NormalizedEntry::Single(msg_idx) = entry
+            && let InputMessage::Assistant {
+                tool_calls: Some(tool_calls),
+                ..
+            } = &messages[*msg_idx]
+            && !tool_calls.is_empty()
         {
-            tool_calls.sort_by(|a, b| a.id.cmp(&b.id));
-            if !tool_calls.is_empty() {
-                tool_result_ranges.push(index + 1..index + 1 + tool_calls.len());
-            }
+            tool_result_ranges.push(index + 1..index + 1 + tool_calls.len());
         }
     }
     for range in tool_result_ranges {
         // A range that extends past the last message has no complete set of
         // results and keeps its order.
-        let Some(results) = other_messages.get_mut(range) else {
+        let Some(results) = other_entries.get_mut(range) else {
             continue;
         };
-        results.sort_by(|a, b| tool_result_sort_key(a).cmp(&tool_result_sort_key(b)));
+        results.sort_by(|a, b| {
+            tool_result_sort_key(a, messages).cmp(&tool_result_sort_key(b, messages))
+        });
     }
 
-    system_messages.extend(other_messages);
-    system_messages
+    (system_indices, other_entries)
 }
 
-/// Return the sort key of a message in a tool-result range: tool results sort
+/// Return the sort key of an entry in a tool-result range: tool results sort
 /// before other messages and, among themselves, by tool call ID with a
 /// missing ID first. The key is a total order, so the sort is defined for a
 /// range that contains a message that is not a tool result.
-fn tool_result_sort_key(message: &InputMessage) -> (bool, Option<&str>) {
-    match message {
-        InputMessage::Tool { tool_call_id, .. } => (false, tool_call_id.as_deref()),
-        _ => (true, None),
-    }
-}
-
-/// Insert the system messages that hold the tool prompt and the response
-/// format after the leading system messages. A conversation without a leading
-/// system message first receives an empty one.
-fn add_system_messages(
-    messages: &mut Vec<InputMessage>,
-    tool_prompt: Option<Prompt>,
-    response_format: &ResponseFormat,
-) {
-    let response_format = match response_format {
-        ResponseFormat::Text | ResponseFormat::Regex(_) => None,
-        ResponseFormat::JsonObject => Some(Prompt::plain(JSON_OBJECT_SYSTEM_PROMPT)),
-        ResponseFormat::JsonSchema(schema) => {
-            let schema = stringify_spaced(schema);
-            Some(prompt!(
-                "## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n{schema}"
-            ))
-        }
-    };
-    if tool_prompt.is_none() && response_format.is_none() {
-        return;
-    }
-    let mut index = messages
-        .iter()
-        .position(|message| !matches!(message, InputMessage::System { .. }))
-        .unwrap_or(messages.len());
-    if index == 0 {
-        messages.insert(
-            0,
-            InputMessage::System {
-                content: Prompt::new(),
-                image_sources: Vec::new(),
-                tools: None,
-            },
-        );
-        index = 1;
-    }
-    for content in [tool_prompt, response_format].into_iter().flatten() {
-        messages.insert(
-            index,
-            InputMessage::System {
-                content,
-                image_sources: Vec::new(),
-                tools: None,
-            },
-        );
-        index += 1;
+fn tool_result_sort_key<'a>(
+    entry: &NormalizedEntry,
+    messages: &'a [InputMessage],
+) -> (bool, Option<&'a str>) {
+    match entry {
+        NormalizedEntry::Single(idx) => match &messages[*idx] {
+            InputMessage::Tool { tool_call_id, .. } => (false, tool_call_id.as_deref()),
+            _ => (true, None),
+        },
+        NormalizedEntry::MergedUsers(_) => (true, None),
     }
 }
