@@ -351,7 +351,7 @@ mod tests {
         assert!(render(&conversation).contains("<｜Assistant｜></think>b<｜end▁of▁sentence｜>"));
         assert!(render_v4(&conversation).contains("<｜Assistant｜></think>b<｜end▁of▁sentence｜>"));
 
-        conversation.tools = vec![tool()];
+        conversation.tools = Arc::from([tool()]);
         assert!(
             render(&conversation).contains("<｜Assistant｜><think>r</think>b<｜end▁of▁sentence｜>")
         );
@@ -435,7 +435,7 @@ mod tests {
     fn v4_renders_the_tool_prompt_as_a_system_message() {
         let conversation = Conversation {
             messages: vec![user("a")],
-            tools: vec![tool()],
+            tools: Arc::from([tool()]),
             tool_choice: ToolChoice::Required,
             thinking_mode: false,
             ..Conversation::default()
@@ -610,7 +610,7 @@ mod tests {
             ],
             // With the tool prompt, rendering includes the reasoning content of
             // the historical assistant message.
-            tools: vec![tool()],
+            tools: Arc::from([tool()]),
             ..Conversation::default()
         };
         let ids = DeepseekV41Encoding::new()

@@ -90,6 +90,7 @@ impl ProtocolRequest for ChatCompletionRequest {
             ));
         }
         let (tools, tool_choice) = convert_tools(tools, self.tool_choice, thinking_mode)?;
+        let tools: Arc<[ToolDefinition]> = tools.into();
         if json_mode && is_prefix_continuation {
             return Err(ConversionError::bad_request(
                 "response_format json_object should not be used with prefix",
