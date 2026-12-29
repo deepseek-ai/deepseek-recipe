@@ -805,6 +805,7 @@ impl ProtocolRequest for ResponsesRequest {
         let (tools, tool_choice) =
             tool_set.convert_tools(self.tool_choice, thinking_mode, &options)?;
         normalize_message_tools(&mut messages, &tools);
+        let tools: Arc<[ToolDefinition]> = tools.into();
         let (response_format, constraint_format) = convert_text_format(self.text, &messages)?;
         let output_constraint = resolve_output_constraint(
             &tools,

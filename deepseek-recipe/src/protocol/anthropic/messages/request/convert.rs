@@ -92,6 +92,7 @@ impl ProtocolRequest for MessagesRequest {
         })?;
         let (tools, tool_choice) = convert_tools(tool_set, self.tool_choice, thinking_mode)?;
         normalize_message_tools(&mut messages, &tools);
+        let tools: Arc<[ToolDefinition]> = tools.into();
         let output_constraint =
             resolve_output_constraint(&tools, tool_choice, &ResponseFormat::Text, false)?;
         let stop_sequences = self.stop_sequences.unwrap_or_default();

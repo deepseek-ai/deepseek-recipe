@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::messages::InputMessage;
@@ -23,7 +25,7 @@ pub struct Conversation {
     /// [`ThinkingEnd`]: crate::special_tokens::SpecialToken::ThinkingEnd
     pub thinking_mode: bool,
     /// Available client tools, in declaration order.
-    pub tools: Vec<ToolDefinition>,
+    pub tools: Arc<[ToolDefinition]>,
     /// Tool selection after protocol-specific normalization.
     pub tool_choice: ToolChoice,
     /// Reasoning effort for the reasoning effort prompt, which rendering
@@ -42,7 +44,7 @@ impl Default for Conversation {
         Self {
             messages: Vec::new(),
             thinking_mode: true,
-            tools: Vec::new(),
+            tools: Arc::default(),
             tool_choice: ToolChoice::Auto,
             reasoning_effort: None,
             response_format: ResponseFormat::Text,

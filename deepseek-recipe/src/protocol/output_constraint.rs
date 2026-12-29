@@ -1,5 +1,7 @@
 //! Selection of the output constraint shared by the protocol adapters.
 
+use std::sync::Arc;
+
 use deepseek_recipe_core::conversation::ResponseFormat;
 use deepseek_recipe_core::tools::{ToolChoice, ToolDefinition};
 
@@ -26,7 +28,7 @@ use crate::request::{ConversionError, OutputConstraint};
 /// non-strict definitions or all are strict and `has_response_format` is
 /// `true`.
 pub(crate) fn resolve_output_constraint(
-    tools: &[ToolDefinition],
+    tools: &Arc<[ToolDefinition]>,
     tool_choice: ToolChoice,
     response_format: &ResponseFormat,
     has_response_format: bool,
@@ -45,7 +47,7 @@ pub(crate) fn resolve_output_constraint(
             }
         }
         return Ok(Some(OutputConstraint::ToolCalls {
-            tools: tools.to_vec(),
+            tools: Arc::clone(tools),
             required: tool_choice == ToolChoice::Required,
         }));
     }
@@ -57,4 +59,36 @@ pub(crate) fn resolve_output_constraint(
         ResponseFormat::Regex(regex) => Some(OutputConstraint::Regex(regex.clone())),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_calls_constraint_shares_tool_slice_allocation() {
+        let tools: Arc<[ToolDefinition]> = Arc::from([ToolDefinition {
+            name: "search".to_string(),
+            description: Some("Search docs".to_string()),
+            parameters: serde_json::json!({"type": "object"}),
+            strict: None,
+            defer_loading: false,
+        }]);
+        let constraint = resolve_output_constraint(
+            &tools,
+            ToolChoice::Auto,
+            &ResponseFormat::Text,
+            false,
+        )
+        .expect("valid tool constraint");
+        let Some(OutputConstraint::ToolCalls {
+            tools: constraint_tools,
+            required,
+        }) = constraint
+        else {
+            panic!("expected OutputConstraint::ToolCalls");
+        };
+        assert!(!required);
+        assert!(Arc::ptr_eq(&tools, &constraint_tools));
+    }
 }
