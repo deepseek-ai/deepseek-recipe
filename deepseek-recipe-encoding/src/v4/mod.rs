@@ -42,13 +42,24 @@ fn parse_tool_call_arguments(tool_call: &ToolCall) -> serde_json::Map<String, se
     })
 }
 
-/// Return the tool definition object that a tool prompt lists.
-fn tool_definition_json(tool: &ToolDefinition) -> serde_json::Value {
-    serde_json::json!({
-        "name": tool.name,
-        "description": tool.description.as_deref().unwrap_or_default(),
-        "parameters": tool.parameters,
-    })
+/// Borrowed view of a [`ToolDefinition`] for zero-clone JSON serialization in
+/// tool prompts. Field order matches the rendered schema (`name`,
+/// `description`, `parameters`).
+#[derive(serde::Serialize)]
+struct ToolDefinitionRef<'a> {
+    name: &'a str,
+    description: &'a str,
+    parameters: &'a serde_json::Value,
+}
+
+/// Return a borrowed view of the tool definition object that a tool prompt
+/// lists, avoiding a deep clone of `tool.parameters`.
+fn tool_definition_ref(tool: &ToolDefinition) -> ToolDefinitionRef<'_> {
+    ToolDefinitionRef {
+        name: &tool.name,
+        description: tool.description.as_deref().unwrap_or_default(),
+        parameters: &tool.parameters,
+    }
 }
 
 /// Return the instructions for the DSML tool call format, which precede the
