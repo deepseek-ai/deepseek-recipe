@@ -367,9 +367,12 @@ def test_output_constraints_reach_inference_options():
     }).convert(ConversionOptions())
     constraint = strict_tools.inference_options.output_constraint
     assert constraint.kind == "tool_call"
-    assert json.loads(constraint.schema)[0]["function"]["parameters"] == {
+    first_schema = constraint.schema
+    assert json.loads(first_schema)[0]["function"]["parameters"] == {
         **schema, "additionalProperties": False, "required": ["a"],
     }
+    assert constraint.schema == first_schema
+    assert repr(constraint) == f'OutputConstraint(kind="tool_call", schema={json.dumps(first_schema)})'
     unconstrained = ResponsesRequest(RESPONSES_REQUEST).convert(ConversionOptions())
     assert unconstrained.inference_options.output_constraint is None
 
